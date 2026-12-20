@@ -8,8 +8,9 @@ use crate::engine::dsp::FxSettings;
 use crate::engine::track::{LoopTrack, TrackState};
 use crate::engine::{EngineCommand, EngineTelemetry, PlayMode, TrackCmd, INITIAL_TRACKS};
 use widgets::{
-    draw_card_accent_bar, draw_chassis_screws, draw_hw_fader, draw_hw_pad, draw_led_dot,
-    draw_loop_wheel, draw_stereo_meter, state_color, toggle_chip,
+    draw_hw_fader, draw_hw_pad, draw_hw_switch, draw_led_dot, draw_loop_wheel, draw_stereo_meter,
+    draw_vertical_fader, draw_vertical_stereo_meter, state_color, BOSS_AMBER, BOSS_GREEN,
+    BOSS_RED, CHASSIS_BG, PANEL_BG, SEAM, SILKSCREEN, SILKSCREEN_DIM, WELL_BG,
 };
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -42,7 +43,9 @@ impl BindableAction {
             BindableAction::TrackClear(i) => format!("Track {} Clear", i + 1),
             BindableAction::PrevTrack => "Focus Previous Track".to_string(),
             BindableAction::NextTrack => "Focus Next Track".to_string(),
-            BindableAction::ToggleFocusedOneShot => "Toggle 1-SHOT (MPC) on Focused Track".to_string(),
+            BindableAction::ToggleFocusedOneShot => {
+                "Toggle 1-SHOT (MPC) on Focused Track".to_string()
+            }
             BindableAction::ToggleFocusedReverse => "Toggle REV on Focused Track".to_string(),
             BindableAction::ToggleFocusedSync => "Toggle SYNC on Focused Track".to_string(),
             BindableAction::StopAll => "Stop All Tracks".to_string(),
@@ -79,7 +82,6 @@ pub struct LoopstationApp {
     monitor_enabled: bool,
     master_volume: f32,
     input_fx: FxSettings,
-    show_input_fx: bool,
 
     track_volumes: Vec<f32>,
     track_pans: Vec<f32>,
@@ -97,7 +99,7 @@ pub struct LoopstationApp {
 
 impl LoopstationApp {
     pub fn new(cc: &eframe::CreationContext<'_>) -> Self {
-        configure_dark_studio_theme(&cc.egui_ctx);
+        configure_hardware_theme(&cc.egui_ctx);
 
         let audio = AudioSystem::new();
         let input_devices = audio.list_input_devices();
@@ -192,7 +194,6 @@ impl LoopstationApp {
             monitor_enabled: false,
             master_volume: 0.9,
             input_fx: FxSettings::default(),
-            show_input_fx: false,
             track_volumes: vec![0.85; INITIAL_TRACKS],
             track_pans: vec![0.0; INITIAL_TRACKS],
             track_fx: vec![FxSettings::default(); INITIAL_TRACKS],
@@ -251,14 +252,17 @@ impl LoopstationApp {
         self.track_fx.remove(idx);
         self.track_fx_open.remove(idx);
 
-        self.keybinds.retain(|kb| !matches!(
-            kb.action,
-            BindableAction::TrackRecDub(i)
-                | BindableAction::TrackOneShot(i)
-                | BindableAction::TrackStop(i)
-                | BindableAction::TrackUndo(i)
-                | BindableAction::TrackClear(i) if i == idx
-        ));
+        self.keybinds.retain(|kb| {
+            !matches!(
+                kb.action,
+                BindableAction::TrackRecDub(i)
+                    | BindableAction::TrackOneShot(i)
+                    | BindableAction::TrackStop(i)
+                    | BindableAction::TrackUndo(i)
+                    | BindableAction::TrackClear(i)
+                    if i == idx
+            )
+        });
         for kb in &mut self.keybinds {
             match &mut kb.action {
                 BindableAction::TrackRecDub(i)
@@ -282,15 +286,6 @@ impl LoopstationApp {
     fn refresh_devices(&mut self) {
         self.input_devices = self.audio.list_input_devices();
         self.output_devices = self.audio.list_output_devices();
-    }
-
-    fn key_short(&self, action: BindableAction) -> String {
-        self.keybinds
-            .iter()
-            .find(|kb| kb.action == action)
-            .and_then(|kb| kb.key)
-            .map(format_key)
-            .unwrap_or_else(|| "--".to_string())
     }
 
     fn trigger_action(&mut self, action: BindableAction) {
@@ -380,7 +375,6 @@ impl LoopstationApp {
             return;
         }
 
-        // Capture any pressed key for rebinding
         if let Some(rebind_i) = self.rebinding_idx {
             let pressed = ctx.input(|i| {
                 i.events.iter().find_map(|ev| {
@@ -417,12 +411,1123 @@ impl LoopstationApp {
             self.trigger_action(action);
         }
     }
+
+    fn render_top_deck(&mut self, ui: &mut egui::Ui) {
+        let total_w = ui.available_width();
+        let top_h = 158.0;
+        let left_w = (total_w * 0.37).max(280.0);
+        let center_w = (total_w * 0.26).max(220.0);
+        let right_w = (total_w - left_w - center_w - 2.0).max(240.0);
+
+        ui.horizontal_top(|ui| {
+            ui.spacing_mut().item_spacing = Vec2::ZERO;
+
+            // ── LEFT PANEL: INPUT FX ─────────────────────────────────────
+            ui.allocate_ui_with_layout(
+                Vec2::new(left_w, top_h),
+                egui::Layout::top_down(egui::Align::Min),
+                |ui| {
+                    egui::Frame::none()
+                        .fill(PANEL_BG)
+                        .inner_margin(egui::Margin::symmetric(12.0, 10.0))
+                        .show(ui, |ui| {
+                            ui.set_min_size(Vec2::new(left_w - 24.0, top_h - 20.0));
+                            ui.horizontal(|ui| {
+                                let active = is_fx_active(&self.input_fx);
+                                draw_led_dot(ui, active, BOSS_RED, 12.0);
+                                ui.add_space(4.0);
+                                ui.label(
+                                    RichText::new("INPUT FX")
+                                        .size(10.5)
+                                        .strong()
+                                        .color(SILKSCREEN),
+                                );
+                                ui.with_layout(
+                                    egui::Layout::right_to_left(egui::Align::Center),
+                                    |ui| {
+                                        if draw_hw_switch(
+                                            ui,
+                                            false,
+                                            "RESET",
+                                            BOSS_RED,
+                                            Vec2::new(48.0, 17.0),
+                                            active,
+                                        )
+                                        .clicked()
+                                        {
+                                            self.input_fx = FxSettings::default();
+                                            self.audio.send_command(EngineCommand::SetInputFx(
+                                                self.input_fx,
+                                            ));
+                                        }
+                                    },
+                                );
+                            });
+                            ui.add_space(14.0);
+
+                            let mut changed = false;
+                            let inner_w = left_w - 24.0;
+                            let col_w = ((inner_w - 16.0) / 3.0).max(88.0);
+                            egui::Grid::new("top_input_fx_grid")
+                                .num_columns(3)
+                                .spacing(Vec2::new(8.0, 14.0))
+                                .min_col_width(col_w)
+                                .show(ui, |ui| {
+                                    changed |= draw_hw_fader(
+                                        ui,
+                                        "GATE",
+                                        &mut self.input_fx.gate_thresh,
+                                        0.0..=0.15,
+                                        0.0,
+                                        col_w,
+                                        BOSS_AMBER,
+                                        false,
+                                        |v| format!("{:.0}", (v / 0.15) * 100.0),
+                                        "Noise gate threshold (double-click to reset)",
+                                    );
+                                    changed |= draw_hw_fader(
+                                        ui,
+                                        "SUB",
+                                        &mut self.input_fx.sub_mix,
+                                        0.0..=1.0,
+                                        0.0,
+                                        col_w,
+                                        BOSS_RED,
+                                        false,
+                                        |v| format!("{:.0}", v * 100.0),
+                                        "-1 octave voice/beatbox sub",
+                                    );
+                                    changed |= draw_hw_fader(
+                                        ui,
+                                        "COMP",
+                                        &mut self.input_fx.comp_amount,
+                                        0.0..=1.0,
+                                        0.0,
+                                        col_w,
+                                        BOSS_GREEN,
+                                        false,
+                                        |v| format!("{:.0}", v * 100.0),
+                                        "Dynamic compressor",
+                                    );
+                                    ui.end_row();
+
+                                    changed |= draw_hw_fader(
+                                        ui,
+                                        "DRV",
+                                        &mut self.input_fx.drive,
+                                        0.0..=1.0,
+                                        0.0,
+                                        col_w,
+                                        BOSS_RED,
+                                        false,
+                                        |v| format!("{:.0}", v * 100.0),
+                                        "Soft-clip drive",
+                                    );
+                                    changed |= draw_hw_fader(
+                                        ui,
+                                        "CHR",
+                                        &mut self.input_fx.chorus_mix,
+                                        0.0..=1.0,
+                                        0.0,
+                                        col_w,
+                                        SILKSCREEN,
+                                        false,
+                                        |v| format!("{:.0}", v * 100.0),
+                                        "Stereo chorus",
+                                    );
+                                    changed |= draw_hw_fader(
+                                        ui,
+                                        "FLT",
+                                        &mut self.input_fx.filter_cutoff,
+                                        -1.0..=1.0,
+                                        0.0,
+                                        col_w,
+                                        SILKSCREEN,
+                                        true,
+                                        format_filter,
+                                        "DJ filter (-LPF / OFF / +HPF)",
+                                    );
+                                    ui.end_row();
+
+                                    changed |= draw_hw_fader(
+                                        ui,
+                                        "DLY",
+                                        &mut self.input_fx.delay_mix,
+                                        0.0..=1.0,
+                                        0.0,
+                                        col_w,
+                                        BOSS_AMBER,
+                                        false,
+                                        |v| format!("{:.0}", v * 100.0),
+                                        "Stereo delay mix",
+                                    );
+                                    changed |= draw_hw_fader(
+                                        ui,
+                                        "TIME",
+                                        &mut self.input_fx.delay_time_ms,
+                                        50.0..=900.0,
+                                        375.0,
+                                        col_w,
+                                        BOSS_AMBER,
+                                        false,
+                                        |v| format!("{v:.0}"),
+                                        "Delay time in ms",
+                                    );
+                                    changed |= draw_hw_fader(
+                                        ui,
+                                        "REV",
+                                        &mut self.input_fx.reverb_mix,
+                                        0.0..=1.0,
+                                        0.0,
+                                        col_w,
+                                        SILKSCREEN,
+                                        false,
+                                        |v| format!("{:.0}", v * 100.0),
+                                        "Stereo reverb mix",
+                                    );
+                                    ui.end_row();
+                                });
+                            if changed {
+                                self.audio
+                                    .send_command(EngineCommand::SetInputFx(self.input_fx));
+                            }
+                        });
+                },
+            );
+
+            draw_vertical_seam(ui, top_h);
+
+            // ── CENTER PANEL: LCD & TRANSPORT ────────────────────────────
+            ui.allocate_ui_with_layout(
+                Vec2::new(center_w, top_h),
+                egui::Layout::top_down(egui::Align::Min),
+                |ui| {
+                    egui::Frame::none()
+                        .fill(CHASSIS_BG)
+                        .inner_margin(egui::Margin::symmetric(12.0, 10.0))
+                        .show(ui, |ui| {
+                            let inner_w = center_w - 24.0;
+                            ui.set_min_size(Vec2::new(inner_w, top_h - 20.0));
+
+                            // Recessed monochrome backlit LCD display
+                            egui::Frame::none()
+                                .fill(WELL_BG)
+                                .stroke(Stroke::new(1.5_f32, Color32::from_rgb(56, 58, 64)))
+                                .rounding(Rounding::same(2.0))
+                                .inner_margin(egui::Margin::symmetric(10.0, 6.0))
+                                .show(ui, |ui| {
+                                    ui.set_width(inner_w - 20.0);
+                                    ui.horizontal(|ui| {
+                                        ui.label(
+                                            RichText::new("RC-505mkII")
+                                                .monospace()
+                                                .size(9.5)
+                                                .color(SILKSCREEN_DIM),
+                                        );
+                                        ui.with_layout(
+                                            egui::Layout::right_to_left(egui::Align::Center),
+                                            |ui| {
+                                                for b in (0..4).rev() {
+                                                    let active = self.telemetry.current_beat == b
+                                                        && (self.metronome_enabled
+                                                            || self.telemetry.tracks.iter().any(|t| {
+                                                                matches!(
+                                                                    t.state,
+                                                                    TrackState::Playing
+                                                                        | TrackState::Overdubbing
+                                                                )
+                                                            }));
+                                                    let col = if b == 0 {
+                                                        BOSS_RED
+                                                    } else {
+                                                        BOSS_GREEN
+                                                    };
+                                                    draw_led_dot(ui, active, col, 10.0);
+                                                }
+                                            },
+                                        );
+                                    });
+                                    ui.horizontal(|ui| {
+                                        let bpm_drag = ui.add(
+                                            egui::DragValue::new(&mut self.bpm)
+                                                .range(40.0..=240.0)
+                                                .speed(0.5)
+                                                .fixed_decimals(1)
+                                                .suffix(" BPM"),
+                                        );
+                                        if bpm_drag.changed() {
+                                            self.audio
+                                                .send_command(EngineCommand::SetMasterBpm(self.bpm));
+                                        }
+                                        ui.with_layout(
+                                            egui::Layout::right_to_left(egui::Align::Center),
+                                            |ui| {
+                                                let mode_txt = match self.play_mode {
+                                                    PlayMode::Multi => "MULTI",
+                                                    PlayMode::Single => "SINGLE",
+                                                };
+                                                ui.label(
+                                                    RichText::new(mode_txt)
+                                                        .monospace()
+                                                        .size(10.0)
+                                                        .strong()
+                                                        .color(if self.play_mode == PlayMode::Single {
+                                                            BOSS_AMBER
+                                                        } else {
+                                                            SILKSCREEN
+                                                        }),
+                                                );
+                                            },
+                                        );
+                                    });
+                                    let status_line = match &self.save_status {
+                                        Some((msg, _)) => msg.clone(),
+                                        None => {
+                                            let active_n = self
+                                                .telemetry
+                                                .tracks
+                                                .iter()
+                                                .filter(|t| {
+                                                    matches!(
+                                                        t.state,
+                                                        TrackState::Playing
+                                                            | TrackState::Overdubbing
+                                                            | TrackState::Recording
+                                                    )
+                                                })
+                                                .count();
+                                            format!(
+                                                "TRK {:02} · ACT {:02} · QNT {}",
+                                                self.focused_track + 1,
+                                                active_n,
+                                                if self.quantize { "ON" } else { "OFF" }
+                                            )
+                                        }
+                                    };
+                                    ui.label(
+                                        RichText::new(status_line)
+                                            .monospace()
+                                            .size(9.5)
+                                            .color(Color32::from_rgb(172, 176, 184)),
+                                    );
+                                });
+
+                            ui.add_space(6.0);
+
+                            // Switch row under LCD
+                            let sw_gap = 4.0;
+                            let sw_w = ((inner_w - sw_gap * 3.0) / 4.0).max(40.0);
+                            ui.horizontal(|ui| {
+                                ui.spacing_mut().item_spacing.x = sw_gap;
+                                if draw_hw_switch(
+                                    ui,
+                                    false,
+                                    "TAP",
+                                    SILKSCREEN,
+                                    Vec2::new(sw_w, 20.0),
+                                    true,
+                                )
+                                .clicked()
+                                {
+                                    self.trigger_action(BindableAction::TapTempo);
+                                }
+                                if draw_hw_switch(
+                                    ui,
+                                    self.metronome_enabled,
+                                    "MET",
+                                    BOSS_GREEN,
+                                    Vec2::new(sw_w, 20.0),
+                                    true,
+                                )
+                                .clicked()
+                                {
+                                    self.trigger_action(BindableAction::ToggleMetronome);
+                                }
+                                if draw_hw_switch(
+                                    ui,
+                                    self.quantize,
+                                    "QNT",
+                                    BOSS_GREEN,
+                                    Vec2::new(sw_w, 20.0),
+                                    true,
+                                )
+                                .clicked()
+                                {
+                                    self.quantize = !self.quantize;
+                                    self.audio
+                                        .send_command(EngineCommand::SetQuantize(self.quantize));
+                                }
+                                if draw_hw_switch(
+                                    ui,
+                                    self.play_mode == PlayMode::Single,
+                                    match self.play_mode {
+                                        PlayMode::Multi => "MULTI",
+                                        PlayMode::Single => "SNGL",
+                                    },
+                                    BOSS_AMBER,
+                                    Vec2::new(sw_w, 20.0),
+                                    true,
+                                )
+                                .clicked()
+                                {
+                                    self.play_mode = match self.play_mode {
+                                        PlayMode::Multi => PlayMode::Single,
+                                        PlayMode::Single => PlayMode::Multi,
+                                    };
+                                    self.audio
+                                        .send_command(EngineCommand::SetPlayMode(self.play_mode));
+                                }
+                            });
+
+                            ui.add_space(5.0);
+
+                            // Global transport pads
+                            let tr_w = ((inner_w - sw_gap * 2.0) / 3.0).max(52.0);
+                            ui.horizontal(|ui| {
+                                ui.spacing_mut().item_spacing.x = sw_gap;
+                                if draw_hw_pad(
+                                    ui,
+                                    "START",
+                                    "",
+                                    Vec2::new(tr_w, 26.0),
+                                    Color32::from_rgb(20, 48, 30),
+                                    BOSS_GREEN,
+                                    false,
+                                    true,
+                                )
+                                .clicked()
+                                {
+                                    self.trigger_action(BindableAction::StartAll);
+                                }
+                                if draw_hw_pad(
+                                    ui,
+                                    "STOP",
+                                    "",
+                                    Vec2::new(tr_w, 26.0),
+                                    Color32::from_rgb(56, 20, 22),
+                                    BOSS_RED,
+                                    false,
+                                    true,
+                                )
+                                .clicked()
+                                {
+                                    self.trigger_action(BindableAction::StopAll);
+                                }
+                                if draw_hw_pad(
+                                    ui,
+                                    "CLEAR",
+                                    "",
+                                    Vec2::new(tr_w, 26.0),
+                                    Color32::from_rgb(30, 32, 36),
+                                    SILKSCREEN,
+                                    false,
+                                    true,
+                                )
+                                .clicked()
+                                {
+                                    self.trigger_action(BindableAction::ClearAll);
+                                }
+                            });
+
+                            ui.add_space(5.0);
+
+                            // Metronome volume fader
+                            if draw_hw_fader(
+                                ui,
+                                "MET",
+                                &mut self.metronome_volume,
+                                0.0..=1.0,
+                                0.6,
+                                inner_w,
+                                BOSS_GREEN,
+                                false,
+                                |v| format!("{:.0}%", v * 100.0),
+                                "Metronome click volume (double-click to reset)",
+                            ) {
+                                self.audio.send_command(EngineCommand::SetMetronomeVolume(
+                                    self.metronome_volume,
+                                ));
+                            }
+                        });
+                },
+            );
+
+            draw_vertical_seam(ui, top_h);
+
+            // ── RIGHT PANEL: AUDIO I/O & OUTPUT ──────────────────────────
+            ui.allocate_ui_with_layout(
+                Vec2::new(right_w, top_h),
+                egui::Layout::top_down(egui::Align::Min),
+                |ui| {
+                    egui::Frame::none()
+                        .fill(PANEL_BG)
+                        .inner_margin(egui::Margin::symmetric(12.0, 10.0))
+                        .show(ui, |ui| {
+                            let inner_w = right_w - 24.0;
+                            ui.set_min_size(Vec2::new(inner_w, top_h - 20.0));
+
+                            ui.horizontal(|ui| {
+                                ui.label(
+                                    RichText::new("OUTPUT / I/O")
+                                        .size(10.5)
+                                        .strong()
+                                        .color(SILKSCREEN),
+                                );
+                                ui.with_layout(
+                                    egui::Layout::right_to_left(egui::Align::Center),
+                                    |ui| {
+                                        if draw_hw_switch(
+                                            ui,
+                                            self.monitor_enabled,
+                                            if self.monitor_enabled { "MON ON" } else { "MON" },
+                                            BOSS_AMBER,
+                                            Vec2::new(56.0, 17.0),
+                                            true,
+                                        )
+                                        .clicked()
+                                        {
+                                            self.trigger_action(BindableAction::ToggleMonitor);
+                                        }
+                                        ui.add_space(4.0);
+                                        if draw_hw_switch(
+                                            ui,
+                                            false,
+                                            "RFR",
+                                            SILKSCREEN,
+                                            Vec2::new(34.0, 17.0),
+                                            true,
+                                        )
+                                        .on_hover_text("Refresh audio devices")
+                                        .clicked()
+                                        {
+                                            self.refresh_devices();
+                                        }
+                                    },
+                                );
+                            });
+                            ui.add_space(5.0);
+
+                            // IN selector
+                            ui.horizontal(|ui| {
+                                ui.add_sized(
+                                    [30.0, 18.0],
+                                    egui::Label::new(
+                                        RichText::new("IN").size(9.5).strong().color(SILKSCREEN_DIM),
+                                    ),
+                                );
+                                let cur_in = self.audio.current_input_name.clone();
+                                let cur_in_str = cur_in.as_deref().unwrap_or("default");
+                                let in_w = (inner_w - 36.0).max(80.0);
+                                egui::ComboBox::from_id_salt("rc_in_dev")
+                                    .width(in_w)
+                                    .selected_text(short_label(cur_in_str, 26))
+                                    .show_ui(ui, |ui| {
+                                        for dev in &self.input_devices {
+                                            let lbl = if dev.is_default {
+                                                format!("{} (default)", dev.name)
+                                            } else {
+                                                dev.name.clone()
+                                            };
+                                            if ui
+                                                .selectable_label(cur_in_str == dev.name, lbl)
+                                                .clicked()
+                                            {
+                                                let _ = self.audio.select_input_device(&dev.name);
+                                            }
+                                        }
+                                    });
+                            });
+
+                            ui.add_space(2.0);
+
+                            // OUT + buffer
+                            ui.horizontal(|ui| {
+                                ui.add_sized(
+                                    [30.0, 18.0],
+                                    egui::Label::new(
+                                        RichText::new("OUT")
+                                            .size(9.5)
+                                            .strong()
+                                            .color(SILKSCREEN_DIM),
+                                    ),
+                                );
+                                let cur_out = self.audio.current_output_name.clone();
+                                let cur_out_str = cur_out.as_deref().unwrap_or("default");
+                                let buf_w = 64.0;
+                                let out_w = (inner_w - 36.0 - buf_w - 6.0).max(60.0);
+                                egui::ComboBox::from_id_salt("rc_out_dev")
+                                    .width(out_w)
+                                    .selected_text(short_label(cur_out_str, 18))
+                                    .show_ui(ui, |ui| {
+                                        for dev in &self.output_devices {
+                                            let lbl = if dev.is_default {
+                                                format!("{} (default)", dev.name)
+                                            } else {
+                                                dev.name.clone()
+                                            };
+                                            if ui
+                                                .selectable_label(cur_out_str == dev.name, lbl)
+                                                .clicked()
+                                            {
+                                                let _ = self.audio.select_output_device(&dev.name);
+                                            }
+                                        }
+                                    });
+                                let cur_buf = self.audio.buffer_size_frames;
+                                egui::ComboBox::from_id_salt("rc_buf_sz")
+                                    .width(buf_w)
+                                    .selected_text(format!("{cur_buf}"))
+                                    .show_ui(ui, |ui| {
+                                        for sz in [64_u32, 128, 256, 512] {
+                                            if ui
+                                                .selectable_label(
+                                                    cur_buf == sz,
+                                                    format!("{sz} smp"),
+                                                )
+                                                .clicked()
+                                            {
+                                                self.audio.set_buffer_size(sz);
+                                            }
+                                        }
+                                    });
+                            });
+
+                            ui.add_space(4.0);
+
+                            // GAIN + MASTER faders with stereo meter
+                            let fader_w = (inner_w * 0.62).max(110.0);
+                            let meter_w = (inner_w - fader_w - 10.0).max(40.0);
+                            ui.horizontal(|ui| {
+                                if draw_hw_fader(
+                                    ui,
+                                    "GAIN",
+                                    &mut self.input_gain,
+                                    0.0..=2.5,
+                                    1.0,
+                                    fader_w,
+                                    BOSS_RED,
+                                    false,
+                                    |v| format!("{:.0}%", v * 100.0),
+                                    "Input mic gain (double-click to reset)",
+                                ) {
+                                    self.audio
+                                        .send_command(EngineCommand::SetInputGain(self.input_gain));
+                                }
+                                draw_stereo_meter(
+                                    ui,
+                                    self.telemetry.input_peak_l,
+                                    self.telemetry.input_peak_r,
+                                    meter_w,
+                                    12.0,
+                                );
+                            });
+                            ui.horizontal(|ui| {
+                                if draw_hw_fader(
+                                    ui,
+                                    "MSTR",
+                                    &mut self.master_volume,
+                                    0.0..=1.25,
+                                    0.9,
+                                    fader_w,
+                                    BOSS_GREEN,
+                                    false,
+                                    |v| format!("{:.0}%", v * 100.0),
+                                    "Master output volume (double-click to reset)",
+                                ) {
+                                    self.audio.send_command(EngineCommand::SetMasterVolume(
+                                        self.master_volume,
+                                    ));
+                                }
+                                draw_stereo_meter(
+                                    ui,
+                                    self.telemetry.master_peak_l,
+                                    self.telemetry.master_peak_r,
+                                    meter_w,
+                                    12.0,
+                                );
+                            });
+
+                            ui.add_space(4.0);
+
+                            // Bottom utility switch row
+                            let ug = 5.0;
+                            let uw = ((inner_w - ug * 2.0) / 3.0).max(52.0);
+                            ui.horizontal(|ui| {
+                                ui.spacing_mut().item_spacing.x = ug;
+                                if draw_hw_switch(
+                                    ui,
+                                    self.show_keybinds,
+                                    "KEYS",
+                                    SILKSCREEN,
+                                    Vec2::new(uw, 20.0),
+                                    true,
+                                )
+                                .clicked()
+                                {
+                                    self.show_keybinds = !self.show_keybinds;
+                                }
+                                if draw_hw_switch(
+                                    ui,
+                                    false,
+                                    "+ CH",
+                                    SILKSCREEN,
+                                    Vec2::new(uw, 20.0),
+                                    true,
+                                )
+                                .clicked()
+                                {
+                                    self.add_channel();
+                                }
+                                if draw_hw_switch(
+                                    ui,
+                                    false,
+                                    "SAVE",
+                                    BOSS_GREEN,
+                                    Vec2::new(uw, 20.0),
+                                    true,
+                                )
+                                .clicked()
+                                {
+                                    match self.audio.save_loops_wav() {
+                                        Ok(msg) => self.save_status = Some((msg, false)),
+                                        Err(err) => self.save_status = Some((err, true)),
+                                    }
+                                }
+                            });
+                        });
+                },
+            );
+        });
+    }
+
+    fn render_channel_strip(
+        &mut self,
+        ui: &mut egui::Ui,
+        i: usize,
+        strip_w: f32,
+        strip_h: f32,
+    ) {
+        let t = self.telemetry.tracks.get(i).copied().unwrap_or_default();
+        let is_focused = self.focused_track == i;
+        let state_col = state_color(t.state);
+        let pad_x = if strip_w >= 260.0 { 16.0 } else { 10.0 };
+        let inner_w = (strip_w - pad_x * 2.0).max(110.0);
+        let wide = inner_w >= 210.0;
+        let ctrl_w = inner_w.min(248.0);
+        let ctrl_lead = ((inner_w - ctrl_w) * 0.5).max(0.0);
+
+        // Compute responsive wheel & tall vertical fader height so strips fill the console
+        let wheel_sz = (inner_w * 0.62).clamp(112.0, 200.0);
+        let rec_h = if wide { 64.0 } else { 48.0 };
+        let sub_pad_h = if wide { 36.0 } else { 30.0 };
+        let sw_h = if wide { 25.0 } else { 21.0 };
+        let fader_w = if wide { 96.0 } else { 58.0 };
+        let meter_w = if wide { 22.0 } else { 16.0 };
+        let fx_open = self.track_fx_open[i];
+        let fx_bay_h = if fx_open { 74.0 } else { 0.0 };
+        let fixed_h = 30.0 /* header */
+            + wheel_sz
+            + 24.0 /* vol label */
+            + rec_h
+            + sub_pad_h
+            + sw_h * 2.0
+            + 24.0 /* pan */
+            + sw_h /* fx toggle */
+            + fx_bay_h
+            + 66.0 /* spacing */;
+        let fader_h = (strip_h - fixed_h).clamp(120.0, 390.0);
+
+        let strip_bg = if is_focused {
+            Color32::from_rgb(26, 27, 31)
+        } else {
+            CHASSIS_BG
+        };
+
+        egui::Frame::none()
+            .fill(strip_bg)
+            .inner_margin(egui::Margin::symmetric(pad_x, 8.0))
+            .show(ui, |ui| {
+                ui.set_min_size(Vec2::new(inner_w, (strip_h - 16.0).max(200.0)));
+                ui.vertical(|ui| {
+                    // Header: focus LED + TRACK N + subtle x
+                    ui.horizontal(|ui| {
+                        let led_col = if t.state != TrackState::Empty {
+                            state_col
+                        } else {
+                            BOSS_RED
+                        };
+                        draw_led_dot(ui, is_focused || matches!(t.state, TrackState::Recording | TrackState::Playing | TrackState::Overdubbing), led_col, 11.0);
+                        ui.add_space(4.0);
+                        ui.label(
+                            RichText::new(format!("TRACK {}", i + 1))
+                                .size(11.0)
+                                .strong()
+                                .color(if is_focused { SILKSCREEN } else { SILKSCREEN_DIM }),
+                        );
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            if self.num_tracks() > 1 {
+                                let x_btn = ui.add(
+                                    egui::Button::new(
+                                        RichText::new("x").size(10.0).color(SILKSCREEN_DIM),
+                                    )
+                                    .fill(Color32::TRANSPARENT)
+                                    .stroke(Stroke::NONE)
+                                    .min_size(Vec2::new(16.0, 16.0)),
+                                );
+                                if x_btn.on_hover_text("Remove channel").clicked() {
+                                    self.remove_channel(i);
+                                    return;
+                                }
+                            }
+                        });
+                    });
+
+                    ui.add_space(6.0);
+
+                    // Illuminated RC-505mkII loop wheel
+                    ui.vertical_centered(|ui| {
+                        if draw_loop_wheel(
+                            ui,
+                            i + 1,
+                            t.state,
+                            t.playhead_norm,
+                            t.loop_seconds,
+                            t.reverse,
+                            t.one_shot,
+                            wheel_sz,
+                        )
+                        .clicked()
+                        {
+                            self.focused_track = i;
+                            self.audio
+                                .send_command(EngineCommand::TrackAction(i, TrackCmd::RecPlayDub));
+                        }
+                    });
+
+                    ui.add_space(8.0);
+
+                    // Tall vertical volume fader + paired stereo LED meter
+                    ui.vertical_centered(|ui| {
+                        ui.horizontal(|ui| {
+                            let bay_w = fader_w + 12.0 + meter_w;
+                            let lead = ((inner_w - bay_w) * 0.5).max(0.0);
+                            if lead > 0.0 {
+                                ui.add_space(lead);
+                            }
+                            if draw_vertical_fader(
+                                ui,
+                                &mut self.track_volumes[i],
+                                0.0..=1.25,
+                                0.85,
+                                fader_h,
+                                fader_w,
+                                if t.state == TrackState::Empty {
+                                    SILKSCREEN
+                                } else {
+                                    state_col
+                                },
+                                "Channel volume (double-click to reset)",
+                            ) {
+                                self.audio.send_command(EngineCommand::SetTrackVolume(
+                                    i,
+                                    self.track_volumes[i],
+                                ));
+                            }
+                            ui.add_space(12.0);
+                            draw_vertical_stereo_meter(ui, t.peak_l, t.peak_r, meter_w, fader_h);
+                        });
+                        ui.add_space(4.0);
+                        ui.label(
+                            RichText::new(format!("LEVEL {:.0}%", self.track_volumes[i] * 100.0))
+                                .monospace()
+                                .size(9.5)
+                                .color(SILKSCREEN_DIM),
+                        );
+                    });
+
+                    ui.add_space(10.0);
+
+                    // Centered proportioned control deck (never stretches into 360px pancakes)
+                    ui.horizontal(|ui| {
+                        if ctrl_lead > 0.0 {
+                            ui.add_space(ctrl_lead);
+                        }
+                        ui.allocate_ui_with_layout(
+                            Vec2::new(ctrl_w, (strip_h - wheel_sz - fader_h - 80.0).max(180.0)),
+                            egui::Layout::top_down(egui::Align::Min),
+                            |ui| {
+                                let (rec_lbl, rec_fill, rec_accent, rec_lit) = match t.state {
+                                    TrackState::Empty => ("REC", Color32::from_rgb(84, 24, 26), BOSS_RED, false),
+                                    TrackState::WaitingToRec => {
+                                        ("WAIT", Color32::from_rgb(88, 68, 18), widgets::BOSS_YELLOW, true)
+                                    }
+                                    TrackState::Recording => ("REC", BOSS_RED.gamma_multiply(0.82), BOSS_RED, true),
+                                    TrackState::Playing => ("DUB", Color32::from_rgb(20, 72, 42), BOSS_GREEN, true),
+                                    TrackState::Overdubbing => {
+                                        ("DUB", Color32::from_rgb(92, 56, 16), BOSS_AMBER, true)
+                                    }
+                                    TrackState::WaitingToStop => {
+                                        ("STOP", Color32::from_rgb(62, 65, 72), SILKSCREEN, true)
+                                    }
+                                    TrackState::Stopped => ("PLAY", Color32::from_rgb(42, 46, 52), BOSS_GREEN, false),
+                                };
+                                if draw_hw_pad(
+                                    ui,
+                                    if t.one_shot && t.state != TrackState::Empty {
+                                        "HIT"
+                                    } else {
+                                        rec_lbl
+                                    },
+                                    "",
+                                    Vec2::new(ctrl_w, rec_h),
+                                    rec_fill,
+                                    rec_accent,
+                                    rec_lit,
+                                    true,
+                                )
+                                .clicked()
+                                {
+                                    self.focused_track = i;
+                                    self.audio
+                                        .send_command(EngineCommand::TrackAction(i, TrackCmd::RecPlayDub));
+                                }
+
+                                ui.add_space(6.0);
+
+                                let gap = 6.0;
+                                let half_w = ((ctrl_w - gap) * 0.5).max(40.0);
+                                let has_audio = t.state != TrackState::Empty;
+                                ui.horizontal(|ui| {
+                                    ui.spacing_mut().item_spacing.x = gap;
+                                    if draw_hw_pad(
+                                        ui,
+                                        "STOP",
+                                        "",
+                                        Vec2::new(half_w, sub_pad_h),
+                                        Color32::from_rgb(38, 40, 46),
+                                        SILKSCREEN,
+                                        t.state == TrackState::Stopped,
+                                        has_audio,
+                                    )
+                                    .clicked()
+                                    {
+                                        self.focused_track = i;
+                                        self.audio
+                                            .send_command(EngineCommand::TrackAction(i, TrackCmd::Stop));
+                                    }
+                                    if draw_hw_pad(
+                                        ui,
+                                        "1-SHOT",
+                                        "",
+                                        Vec2::new(half_w, sub_pad_h),
+                                        Color32::from_rgb(46, 30, 32),
+                                        BOSS_RED,
+                                        false,
+                                        has_audio,
+                                    )
+                                    .clicked()
+                                    {
+                                        self.focused_track = i;
+                                        self.audio.send_command(EngineCommand::TrackAction(
+                                            i,
+                                            TrackCmd::TriggerOneShot,
+                                        ));
+                                    }
+                                });
+
+                                ui.add_space(8.0);
+
+                                let tw = ((ctrl_w - gap * 2.0) / 3.0).max(30.0);
+                                ui.horizontal(|ui| {
+                                    ui.spacing_mut().item_spacing.x = gap;
+                                    if draw_hw_switch(
+                                        ui,
+                                        false,
+                                        &format!("U{}", t.undo_depth),
+                                        SILKSCREEN,
+                                        Vec2::new(tw, sw_h),
+                                        t.undo_depth > 0,
+                                    )
+                                    .on_hover_text("Undo")
+                                    .clicked()
+                                    {
+                                        self.audio
+                                            .send_command(EngineCommand::TrackAction(i, TrackCmd::Undo));
+                                    }
+                                    if draw_hw_switch(
+                                        ui,
+                                        false,
+                                        &format!("R{}", t.redo_depth),
+                                        SILKSCREEN,
+                                        Vec2::new(tw, sw_h),
+                                        t.redo_depth > 0,
+                                    )
+                                    .on_hover_text("Redo")
+                                    .clicked()
+                                    {
+                                        self.audio
+                                            .send_command(EngineCommand::TrackAction(i, TrackCmd::Redo));
+                                    }
+                                    if draw_hw_switch(
+                                        ui,
+                                        false,
+                                        "CLR",
+                                        BOSS_RED,
+                                        Vec2::new(tw, sw_h),
+                                        has_audio,
+                                    )
+                                    .on_hover_text("Clear channel")
+                                    .clicked()
+                                    {
+                                        self.audio
+                                            .send_command(EngineCommand::TrackAction(i, TrackCmd::Clear));
+                                    }
+                                });
+
+                                ui.add_space(5.0);
+
+                                ui.horizontal(|ui| {
+                                    ui.spacing_mut().item_spacing.x = gap;
+                                    if draw_hw_switch(
+                                        ui,
+                                        t.reverse,
+                                        "REV",
+                                        BOSS_AMBER,
+                                        Vec2::new(tw, sw_h),
+                                        true,
+                                    )
+                                    .clicked()
+                                    {
+                                        self.audio
+                                            .send_command(EngineCommand::SetTrackReverse(i, !t.reverse));
+                                    }
+                                    if draw_hw_switch(
+                                        ui,
+                                        t.one_shot,
+                                        "1-S",
+                                        BOSS_RED,
+                                        Vec2::new(tw, sw_h),
+                                        true,
+                                    )
+                                    .on_hover_text("Toggle one-shot mode")
+                                    .clicked()
+                                    {
+                                        self.audio
+                                            .send_command(EngineCommand::SetTrackOneShot(i, !t.one_shot));
+                                    }
+                                    if draw_hw_switch(
+                                        ui,
+                                        t.loop_sync,
+                                        "SYNC",
+                                        SILKSCREEN,
+                                        Vec2::new(tw, sw_h),
+                                        true,
+                                    )
+                                    .clicked()
+                                    {
+                                        self.audio
+                                            .send_command(EngineCommand::SetTrackLoopSync(i, !t.loop_sync));
+                                    }
+                                });
+
+                                ui.add_space(8.0);
+
+                                if draw_hw_fader(
+                                    ui,
+                                    "PAN",
+                                    &mut self.track_pans[i],
+                                    -1.0..=1.0,
+                                    0.0,
+                                    ctrl_w,
+                                    SILKSCREEN,
+                                    true,
+                                    format_pan,
+                                    "Stereo pan (double-click to center)",
+                                ) {
+                                    self.audio
+                                        .send_command(EngineCommand::SetTrackPan(i, self.track_pans[i]));
+                                }
+
+                                ui.add_space(5.0);
+
+                                let fx_active = is_fx_active(&self.track_fx[i]);
+                                if draw_hw_switch(
+                                    ui,
+                                    fx_open || fx_active,
+                                    if fx_active { "TRACK FX •" } else { "TRACK FX" },
+                                    BOSS_RED,
+                                    Vec2::new(ctrl_w, sw_h),
+                                    true,
+                                )
+                                .clicked()
+                                {
+                                    self.track_fx_open[i] = !self.track_fx_open[i];
+                                }
+
+                                if fx_open {
+                                    ui.add_space(5.0);
+                                    egui::Frame::none()
+                                        .fill(WELL_BG)
+                                        .stroke(Stroke::new(1.0_f32, SEAM))
+                                        .rounding(Rounding::same(2.0))
+                                        .inner_margin(egui::Margin::same(6.0))
+                                        .show(ui, |ui| {
+                                            let fx_w = (ctrl_w - 14.0).max(80.0);
+                                            let mut changed = false;
+                                            let fx = &mut self.track_fx[i];
+                                            changed |= draw_hw_fader(
+                                                ui,
+                                                "FLT",
+                                                &mut fx.filter_cutoff,
+                                                -1.0..=1.0,
+                                                0.0,
+                                                fx_w,
+                                                SILKSCREEN,
+                                                true,
+                                                format_filter,
+                                                "DJ filter (-LPF / OFF / +HPF)",
+                                            );
+                                            changed |= draw_hw_fader(
+                                                ui,
+                                                "DLY",
+                                                &mut fx.delay_mix,
+                                                0.0..=1.0,
+                                                0.0,
+                                                fx_w,
+                                                BOSS_AMBER,
+                                                false,
+                                                |v| format!("{:.0}%", v * 100.0),
+                                                "Stereo delay mix",
+                                            );
+                                            changed |= draw_hw_fader(
+                                                ui,
+                                                "REV",
+                                                &mut fx.reverb_mix,
+                                                0.0..=1.0,
+                                                0.0,
+                                                fx_w,
+                                                SILKSCREEN,
+                                                false,
+                                                |v| format!("{:.0}%", v * 100.0),
+                                                "Stereo reverb mix",
+                                            );
+                                            if changed {
+                                                self.audio
+                                                    .send_command(EngineCommand::SetTrackFx(i, *fx));
+                                            }
+                                        });
+                                }
+                            },
+                        );
+                    });
+                });
+            });
+    }
 }
 
 impl eframe::App for LoopstationApp {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         if let Some(tel) = self.audio.poll_telemetry() {
-            // Sync BPM if inferred from first loop
             if (tel.bpm - self.bpm).abs() > 0.25 {
                 self.bpm = tel.bpm;
             }
@@ -432,1241 +1537,68 @@ impl eframe::App for LoopstationApp {
         self.handle_keyboard(ctx);
         ctx.request_repaint_after(std::time::Duration::from_millis(16));
 
-        // Top Bar: Audio Devices + Master Transport (RC-505mkII matte gunmetal console)
-        egui::TopBottomPanel::top("top_bar")
-            .frame(
-                egui::Frame::none()
-                    .fill(Color32::from_rgb(24, 25, 28))
-                    .stroke(Stroke::new(1.0_f32, Color32::from_rgb(52, 54, 60)))
-                    .inner_margin(egui::Margin::symmetric(18.0, 10.0)),
-            )
+        // Top Deck: Input FX | LCD & Transport | Output / I/O
+        egui::TopBottomPanel::top("rc505_top_deck")
+            .frame(egui::Frame::none().fill(PANEL_BG))
             .show(ctx, |ui| {
-                let panel_rect = ui.max_rect().expand2(Vec2::new(16.0, 8.0));
-                draw_chassis_screws(ui, panel_rect);
-                ui.spacing_mut().item_spacing = Vec2::new(6.0, 5.0);
-
-                // Row 1: Brand + MIC Group + OUT Group + Utilities
-                ui.horizontal_wrapped(|ui| {
-                    // Brand badge (authentic Boss white/red silkscreen)
-                    ui.horizontal(|ui| {
-                        draw_led_dot(ui, true, Color32::from_rgb(235, 36, 42), 12.0);
-                        ui.label(
-                            RichText::new("LOOPSTATION")
-                                .strong()
-                                .size(15.5)
-                                .color(Color32::from_rgb(242, 244, 247)),
-                        );
-                    });
-                    ui.add_space(4.0);
-
-                    // MIC device group
-                    group_frame().show(ui, |ui| { ui.horizontal(|ui| {
-                        ui.label(
-                            RichText::new("IN")
-                                .strong()
-                                .size(10.5)
-                                .color(Color32::from_rgb(130, 145, 168)),
-                        );
-                        let current_in = self
-                            .audio
-                            .current_input_name
-                            .clone()
-                            .unwrap_or_else(|| "None".to_string());
-                        egui::ComboBox::from_id_salt("mic_select")
-                            .width(112.0)
-                            .selected_text(&current_in)
-                            .show_ui(ui, |ui| {
-                                for dev in self.input_devices.clone() {
-                                    let label = if dev.is_default {
-                                        format!("★ {}", dev.name)
-                                    } else {
-                                        dev.name.clone()
-                                    };
-                                    if ui
-                                        .selectable_label(current_in == dev.name, label)
-                                        .clicked()
-                                    {
-                                        if let Err(e) = self.audio.select_input_device(&dev.name) {
-                                            self.audio.last_error = Some(e);
-                                        }
-                                    }
-                                }
-                            });
-
-                        if draw_hw_fader(
-                            ui,
-                            "",
-                            &mut self.input_gain,
-                            0.0..=2.5,
-                            1.0,
-                            56.0,
-                            Color32::from_rgb(235, 36, 42),
-                            false,
-                            |v| format!("{:.0}%", v * 100.0),
-                            "Input Gain (double-click to reset)",
-                        ) {
-                            self.audio
-                                .send_command(EngineCommand::SetInputGain(self.input_gain));
-                        }
-                        draw_stereo_meter(
-                            ui,
-                            self.telemetry.input_peak_l,
-                            self.telemetry.input_peak_r,
-                            44.0,
-                            15.0,
-                        );
-
-                        let mon_fill = if self.monitor_enabled {
-                            Color32::from_rgb(245, 158, 11)
-                        } else {
-                            Color32::from_rgb(33, 39, 52)
-                        };
-                        let mon_stroke = if self.monitor_enabled {
-                            Color32::from_rgb(252, 211, 77)
-                        } else {
-                            Color32::from_rgb(52, 60, 78)
-                        };
-                        let mon_btn = egui::Button::new(
-                            RichText::new(if self.monitor_enabled { "MON ON" } else { "MON" })
-                                .size(11.0)
-                                .strong()
-                                .color(if self.monitor_enabled {
-                                    Color32::from_rgb(17, 20, 26)
-                                } else {
-                                    Color32::from_rgb(180, 192, 210)
-                                }),
-                        )
-                        .fill(mon_fill)
-                        .stroke(Stroke::new(1.0_f32, mon_stroke))
-                        .rounding(Rounding::same(5.0))
-                        .min_size(Vec2::new(46.0, 22.0));
-                        if ui
-                            .add(mon_btn)
-                            .on_hover_text("Hear live mic through speakers (use headphones to avoid feedback!)")
-                            .clicked()
-                        {
-                            self.trigger_action(BindableAction::ToggleMonitor);
-                        }
-                    }); });
-
-                    // OUT device group
-                    group_frame().show(ui, |ui| { ui.horizontal(|ui| {
-                        ui.label(
-                            RichText::new("OUT")
-                                .strong()
-                                .size(10.5)
-                                .color(Color32::from_rgb(130, 145, 168)),
-                        );
-                        let current_out = self
-                            .audio
-                            .current_output_name
-                            .clone()
-                            .unwrap_or_else(|| "None".to_string());
-                        egui::ComboBox::from_id_salt("spk_select")
-                            .width(112.0)
-                            .selected_text(&current_out)
-                            .show_ui(ui, |ui| {
-                                for dev in self.output_devices.clone() {
-                                    let label = if dev.is_default {
-                                        format!("★ {}", dev.name)
-                                    } else {
-                                        dev.name.clone()
-                                    };
-                                    if ui
-                                        .selectable_label(current_out == dev.name, label)
-                                        .clicked()
-                                    {
-                                        if let Err(e) = self.audio.select_output_device(&dev.name) {
-                                            self.audio.last_error = Some(e);
-                                        }
-                                    }
-                                }
-                            });
-
-                        if draw_hw_fader(
-                            ui,
-                            "",
-                            &mut self.master_volume,
-                            0.0..=1.2,
-                            0.9,
-                            56.0,
-                            Color32::from_rgb(220, 224, 232),
-                            false,
-                            |v| format!("{:.0}%", v * 100.0),
-                            "Master Volume (double-click to reset)",
-                        ) {
-                            self.audio
-                                .send_command(EngineCommand::SetMasterVolume(self.master_volume));
-                        }
-                        draw_stereo_meter(
-                            ui,
-                            self.telemetry.master_peak_l,
-                            self.telemetry.master_peak_r,
-                            44.0,
-                            15.0,
-                        );
-                    }); });
-
-                    // Right audio settings group
-                    group_frame().show(ui, |ui| { ui.horizontal(|ui| {
-                        if ui
-                            .add(
-                                egui::Button::new(RichText::new("↻").size(13.0))
-                                    .fill(Color32::from_rgb(33, 39, 52))
-                                    .rounding(Rounding::same(5.0))
-                                    .min_size(Vec2::new(26.0, 22.0)),
-                            )
-                            .on_hover_text("Refresh audio devices")
-                            .clicked()
-                        {
-                            self.refresh_devices();
-                        }
-
-                        let cur_buf = self.audio.buffer_size_frames;
-                        egui::ComboBox::from_id_salt("buf_select")
-                            .width(70.0)
-                            .selected_text(format!("{cur_buf} smp"))
-                            .show_ui(ui, |ui| {
-                                for sz in [64_u32, 128, 256, 512] {
-                                    let ms = (sz as f32 / 48.0).round() as u32;
-                                    if ui
-                                        .selectable_label(cur_buf == sz, format!("{sz} smp (~{ms}ms)"))
-                                        .clicked()
-                                    {
-                                        self.audio.set_buffer_size(sz);
-                                    }
-                                }
-                            });
-
-                        if toggle_chip(
-                            ui,
-                            self.show_keybinds,
-                            "Keys",
-                            Color32::from_rgb(232, 235, 240),
-                            Vec2::new(50.0, 22.0),
-                        )
-                        .on_hover_text("Configure keyboard shortcuts")
-                        .clicked()
-                        {
-                            self.show_keybinds = !self.show_keybinds;
-                        }
-                    }); });
-                });
-
-                ui.add_space(5.0);
-
-                // Row 2: Tempo / Clock + Transport + Deck Controls
-                ui.horizontal_wrapped(|ui| {
-                    // Recessed backlit monochrome LCD BPM & beat clock display
-                    lcd_frame().show(ui, |ui| { ui.horizontal(|ui| {
-                        ui.label(
-                            RichText::new("BPM")
-                                .monospace()
-                                .strong()
-                                .size(10.0)
-                                .color(Color32::from_rgb(224, 228, 236)),
-                        );
-                        if ui
-                            .add(
-                                egui::DragValue::new(&mut self.bpm)
-                                    .range(40.0..=240.0)
-                                    .speed(0.3)
-                                    .fixed_decimals(1),
-                            )
-                            .changed()
-                        {
-                            self.audio
-                                .send_command(EngineCommand::SetMasterBpm(self.bpm));
-                        }
-
-                        if ui
-                            .add(
-                                egui::Button::new(
-                                    RichText::new("TAP")
-                                        .size(10.5)
-                                        .strong()
-                                        .color(Color32::from_rgb(226, 232, 240)),
-                                )
-                                .fill(Color32::from_rgb(34, 38, 48))
-                                .stroke(Stroke::new(1.0_f32, Color32::from_rgb(64, 72, 88)))
-                                .rounding(Rounding::same(4.0))
-                                .min_size(Vec2::new(36.0, 20.0)),
-                            )
-                            .on_hover_text("Tap tempo (B)")
-                            .clicked()
-                        {
-                            self.trigger_action(BindableAction::TapTempo);
-                        }
-
-                        ui.add_space(2.0);
-                        for b in 0..4 {
-                            let active = self.telemetry.current_beat == b;
-                            let col = if b == 0 {
-                                Color32::from_rgb(239, 54, 62)
-                            } else {
-                                Color32::from_rgb(16, 205, 118)
-                            };
-                            draw_led_dot(ui, active, col, 12.0);
-                        }
-                    }); });
-
-                    // Sync & mode toggles (monochrome silver/red RC-505mkII panel LEDs)
-                    if toggle_chip(
-                        ui,
-                        self.metronome_enabled,
-                        "Metronome",
-                        Color32::from_rgb(232, 235, 240),
-                        Vec2::new(82.0, 26.0),
-                    )
-                    .clicked()
-                    {
-                        self.trigger_action(BindableAction::ToggleMetronome);
-                    }
-                    if self.metronome_enabled {
-                        if draw_hw_fader(
-                            ui,
-                            "",
-                            &mut self.metronome_volume,
-                            0.0..=1.0,
-                            0.6,
-                            56.0,
-                            Color32::from_rgb(224, 228, 236),
-                            false,
-                            |v| format!("{:.0}%", v * 100.0),
-                            "Metronome Volume (double-click to reset)",
-                        ) {
-                            self.audio.send_command(EngineCommand::SetMetronomeVolume(
-                                self.metronome_volume,
-                            ));
-                        }
-                    }
-
-                    if toggle_chip(
-                        ui,
-                        self.quantize,
-                        "Quantize",
-                        Color32::from_rgb(28, 212, 96),
-                        Vec2::new(72.0, 26.0),
-                    )
-                    .clicked()
-                    {
-                        self.quantize = !self.quantize;
-                        self.audio
-                            .send_command(EngineCommand::SetQuantize(self.quantize));
-                    }
-
-                    let (mode_label, mode_col) = match self.play_mode {
-                        PlayMode::Multi => ("MULTI", Color32::from_rgb(224, 228, 236)),
-                        PlayMode::Single => ("SINGLE", Color32::from_rgb(255, 152, 24)),
-                    };
-                    if toggle_chip(
-                        ui,
-                        self.play_mode == PlayMode::Single,
-                        &format!("Mode: {mode_label}"),
-                        mode_col,
-                        Vec2::new(92.0, 26.0),
-                    )
-                    .on_hover_text("MULTI: play tracks together · SINGLE: one loop plays at a time")
-                    .clicked()
-                    {
-                        self.play_mode = match self.play_mode {
-                            PlayMode::Multi => PlayMode::Single,
-                            PlayMode::Single => PlayMode::Multi,
-                        };
-                        self.audio
-                            .send_command(EngineCommand::SetPlayMode(self.play_mode));
-                    }
-
-                    ui.separator();
-
-                    // Master transport buttons
-                    if ui
-                        .add(
-                            egui::Button::new(
-                                RichText::new("▶ START")
-                                    .size(11.5)
-                                    .strong()
-                                    .color(Color32::from_rgb(240, 253, 244)),
-                            )
-                            .fill(Color32::from_rgb(21, 102, 52))
-                            .stroke(Stroke::new(1.0_f32, Color32::from_rgb(34, 197, 94).gamma_multiply(0.55)))
-                            .rounding(Rounding::same(5.0))
-                            .min_size(Vec2::new(66.0, 26.0)),
-                        )
-                        .on_hover_text("Start all stopped tracks (Enter)")
-                        .clicked()
-                    {
-                        self.audio.send_command(EngineCommand::StartAll);
-                    }
-                    if ui
-                        .add(
-                            egui::Button::new(
-                                RichText::new("■ STOP")
-                                    .size(11.5)
-                                    .strong()
-                                    .color(Color32::from_rgb(254, 242, 242)),
-                            )
-                            .fill(Color32::from_rgb(127, 29, 29))
-                            .stroke(Stroke::new(1.0_f32, Color32::from_rgb(239, 68, 68).gamma_multiply(0.55)))
-                            .rounding(Rounding::same(5.0))
-                            .min_size(Vec2::new(60.0, 26.0)),
-                        )
-                        .on_hover_text("Stop all tracks (Space)")
-                        .clicked()
-                    {
-                        self.audio.send_command(EngineCommand::StopAll);
-                    }
-                    if ui
-                        .add(
-                            egui::Button::new(
-                                RichText::new("CLEAR")
-                                    .size(11.5)
-                                    .strong()
-                                    .color(Color32::from_rgb(203, 213, 225)),
-                            )
-                            .fill(Color32::from_rgb(33, 39, 52))
-                            .stroke(Stroke::new(1.0_f32, Color32::from_rgb(56, 65, 84)))
-                            .rounding(Rounding::same(5.0))
-                            .min_size(Vec2::new(56.0, 26.0)),
-                        )
-                        .on_hover_text("Clear all tracks (Backspace)")
-                        .clicked()
-                    {
-                        self.audio.send_command(EngineCommand::ClearAll);
-                    }
-
-                    ui.separator();
-
-                    let input_fx_label = if is_fx_active(&self.input_fx) {
-                        "Input FX •"
-                    } else {
-                        "Input FX"
-                    };
-                    if toggle_chip(
-                        ui,
-                        self.show_input_fx || is_fx_active(&self.input_fx),
-                        input_fx_label,
-                        Color32::from_rgb(235, 36, 42),
-                        Vec2::new(68.0, 26.0),
-                    )
-                    .clicked()
-                    {
-                        self.show_input_fx = !self.show_input_fx;
-                    }
-                    if ui
-                        .add(
-                            egui::Button::new(
-                                RichText::new("+ CH")
-                                    .size(11.5)
-                                    .strong()
-                                    .color(Color32::from_rgb(235, 238, 242)),
-                            )
-                            .fill(Color32::from_rgb(42, 44, 50))
-                            .stroke(Stroke::new(1.0_f32, Color32::from_rgb(86, 90, 100)))
-                            .rounding(Rounding::same(5.0))
-                            .min_size(Vec2::new(50.0, 26.0)),
-                        )
-                        .on_hover_text("Add a new loop channel")
-                        .clicked()
-                    {
-                        self.add_channel();
-                    }
-                    if ui
-                        .add(
-                            egui::Button::new(
-                                RichText::new("Save")
-                                    .size(11.5)
-                                    .strong()
-                                    .color(Color32::from_rgb(235, 238, 242)),
-                            )
-                            .fill(Color32::from_rgb(42, 44, 50))
-                            .stroke(Stroke::new(1.0_f32, Color32::from_rgb(86, 90, 100)))
-                            .rounding(Rounding::same(5.0))
-                            .min_size(Vec2::new(50.0, 26.0)),
-                        )
-                        .on_hover_text("Save recorded tracks as WAV files in ~/Music/loopstation_<timestamp>/")
-                        .clicked()
-                    {
-                        match self.audio.save_loops_wav() {
-                            Ok(msg) => self.save_status = Some((msg, false)),
-                            Err(err) => self.save_status = Some((err, true)),
-                        }
-                    }
-                });
-
-                // Status / error banners
-                let mut clear_status = false;
-                if let Some((msg, is_err)) = &self.save_status {
-                    let (fg, bg) = if *is_err {
-                        (Color32::from_rgb(252, 165, 165), Color32::from_rgb(56, 20, 24))
-                    } else {
-                        (Color32::from_rgb(134, 239, 172), Color32::from_rgb(16, 46, 29))
-                    };
-                    ui.add_space(4.0);
-                    egui::Frame::none()
-                        .fill(bg)
-                        .stroke(Stroke::new(1.0_f32, fg.gamma_multiply(0.35)))
-                        .rounding(Rounding::same(5.0))
-                        .inner_margin(egui::Margin::symmetric(8.0, 3.0))
-                        .show(ui, |ui| {
-                            ui.horizontal(|ui| {
-                                ui.colored_label(fg, msg);
-                                if ui.small_button("×").clicked() {
-                                    clear_status = true;
-                                }
-                            });
-                        });
-                }
-                if clear_status {
-                    self.save_status = None;
-                }
-
-                if let Some(err) = &self.audio.last_error {
-                    ui.add_space(4.0);
-                    egui::Frame::none()
-                        .fill(Color32::from_rgb(56, 20, 24))
-                        .stroke(Stroke::new(1.0_f32, Color32::from_rgb(248, 113, 113).gamma_multiply(0.4)))
-                        .rounding(Rounding::same(5.0))
-                        .inner_margin(egui::Margin::symmetric(8.0, 3.0))
-                        .show(ui, |ui| {
-                            ui.colored_label(
-                                Color32::from_rgb(252, 165, 165),
-                                format!("Audio error: {err}"),
-                            );
-                        });
-                }
-
-                    // Input FX Rack Drawer (3-column aligned hardware faders)
-                if self.show_input_fx {
-                    ui.add_space(6.0);
-                    egui::Frame::none()
-                        .fill(Color32::from_rgb(13, 15, 19))
-                        .stroke(Stroke::new(1.0_f32, Color32::from_rgb(44, 48, 58)))
-                        .rounding(Rounding::same(8.0))
-                        .inner_margin(egui::Margin::symmetric(12.0, 8.0))
-                        .show(ui, |ui| {
-                            ui.horizontal(|ui| {
-                                ui.label(
-                                    RichText::new("INPUT FX RACK")
-                                        .monospace()
-                                        .strong()
-                                        .size(11.0)
-                                        .color(Color32::from_rgb(239, 54, 62)),
-                                );
-                                ui.label(
-                                    RichText::new("· Pre-loop live processing · double-click fader to reset")
-                                        .size(10.5)
-                                        .color(Color32::from_rgb(112, 120, 136)),
-                                );
-                                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                                    if ui
-                                        .add_enabled(
-                                            is_fx_active(&self.input_fx),
-                                            egui::Button::new(RichText::new("Reset FX").size(10.5))
-                                                .fill(Color32::from_rgb(30, 33, 40))
-                                                .rounding(Rounding::same(4.0)),
-                                        )
-                                        .clicked()
-                                    {
-                                        self.input_fx = FxSettings::default();
-                                        self.audio
-                                            .send_command(EngineCommand::SetInputFx(self.input_fx));
-                                    }
-                                });
-                            });
-                            ui.add_space(4.0);
-
-                            let mut changed = false;
-                            let avail_w = ui.available_width();
-                            let col_w = ((avail_w - 32.0) / 3.0).max(200.0);
-                            egui::Grid::new("input_fx_grid")
-                                .num_columns(3)
-                                .spacing(Vec2::new(16.0, 5.0))
-                                .min_col_width(col_w)
-                                .show(ui, |ui| {
-                                    changed |= draw_hw_fader(
-                                        ui,
-                                        "Gate",
-                                        &mut self.input_fx.gate_thresh,
-                                        0.0..=0.15,
-                                        0.0,
-                                        col_w,
-                                        Color32::from_rgb(245, 158, 11),
-                                        false,
-                                        |v| format!("{:.0}%", (v / 0.15) * 100.0),
-                                        "Noise gate threshold (double-click to reset)",
-                                    );
-                                    changed |= draw_hw_fader(
-                                        ui,
-                                        "Sub",
-                                        &mut self.input_fx.sub_mix,
-                                        0.0..=1.0,
-                                        0.0,
-                                        col_w,
-                                        Color32::from_rgb(168, 85, 247),
-                                        false,
-                                        |v| format!("{:.0}%", v * 100.0),
-                                        "Pitch-synchronous -1 octave voice/beatbox sub",
-                                    );
-                                    changed |= draw_hw_fader(
-                                        ui,
-                                        "Comp",
-                                        &mut self.input_fx.comp_amount,
-                                        0.0..=1.0,
-                                        0.0,
-                                        col_w,
-                                        Color32::from_rgb(16, 205, 118),
-                                        false,
-                                        |v| format!("{:.0}%", v * 100.0),
-                                        "Dynamic compressor",
-                                    );
-                                    ui.end_row();
-
-                                    changed |= draw_hw_fader(
-                                        ui,
-                                        "Drive",
-                                        &mut self.input_fx.drive,
-                                        0.0..=1.0,
-                                        0.0,
-                                        col_w,
-                                        Color32::from_rgb(239, 54, 62),
-                                        false,
-                                        |v| format!("{:.0}%", v * 100.0),
-                                        "Soft-clip saturation",
-                                    );
-                                    changed |= draw_hw_fader(
-                                        ui,
-                                        "Chorus",
-                                        &mut self.input_fx.chorus_mix,
-                                        0.0..=1.0,
-                                        0.0,
-                                        col_w,
-                                        Color32::from_rgb(56, 189, 248),
-                                        false,
-                                        |v| format!("{:.0}%", v * 100.0),
-                                        "Stereo chorus width",
-                                    );
-                                    changed |= draw_hw_fader(
-                                        ui,
-                                        "Filter",
-                                        &mut self.input_fx.filter_cutoff,
-                                        -1.0..=1.0,
-                                        0.0,
-                                        col_w,
-                                        Color32::from_rgb(56, 189, 248),
-                                        true,
-                                        format_filter,
-                                        "DJ filter (-LPF / 0 OFF / +HPF)",
-                                    );
-                                    ui.end_row();
-
-                                    changed |= draw_hw_fader(
-                                        ui,
-                                        "Delay",
-                                        &mut self.input_fx.delay_mix,
-                                        0.0..=1.0,
-                                        0.0,
-                                        col_w,
-                                        Color32::from_rgb(245, 158, 11),
-                                        false,
-                                        |v| format!("{:.0}%", v * 100.0),
-                                        "Stereo feedback delay mix",
-                                    );
-                                    changed |= draw_hw_fader(
-                                        ui,
-                                        "Dly ms",
-                                        &mut self.input_fx.delay_time_ms,
-                                        50.0..=900.0,
-                                        375.0,
-                                        col_w,
-                                        Color32::from_rgb(245, 158, 11),
-                                        false,
-                                        |v| format!("{v:.0}ms"),
-                                        "Delay time in milliseconds",
-                                    );
-                                    changed |= draw_hw_fader(
-                                        ui,
-                                        "Reverb",
-                                        &mut self.input_fx.reverb_mix,
-                                        0.0..=1.0,
-                                        0.0,
-                                        col_w,
-                                        Color32::from_rgb(168, 85, 247),
-                                        false,
-                                        |v| format!("{:.0}%", v * 100.0),
-                                        "Stereo Schroeder reverb mix",
-                                    );
-                                    ui.end_row();
-                                });
-                            if changed {
-                                self.audio
-                                    .send_command(EngineCommand::SetInputFx(self.input_fx));
-                            }
-                        });
-                }
+                self.render_top_deck(ui);
+                let rect = ui.max_rect();
+                ui.painter().line_segment(
+                    [egui::Pos2::new(rect.min.x, rect.max.y - 0.5), egui::Pos2::new(rect.max.x, rect.max.y - 0.5)],
+                    Stroke::new(1.0_f32, SEAM),
+                );
             });
 
-        // Main Track Deck (authentic RC-505mkII matte charcoal chassis)
-        let mut remove_idx: Option<usize> = None;
+        // Main Console Deck: Full-height 5-column channel strips
         egui::CentralPanel::default()
-            .frame(
-                egui::Frame::none()
-                    .fill(Color32::from_rgb(14, 15, 17))
-                    .inner_margin(egui::Margin::same(12.0)),
-            )
+            .frame(egui::Frame::none().fill(CHASSIS_BG))
             .show(ctx, |ui| {
+                let n = self.num_tracks();
                 let avail = ui.available_size();
-                let num_tracks = self.num_tracks();
-                let gap = 8.0_f32;
-                let col_w = if num_tracks <= 5 {
-                    ((avail.x - gap * (num_tracks.saturating_sub(1)) as f32) / num_tracks as f32)
-                        .floor()
-                        .max(150.0)
+                let cols = 5_usize;
+                let seam_total = (cols.saturating_sub(1)) as f32;
+                let strip_w = ((avail.x - seam_total) / cols as f32).max(160.0);
+                let num_rows = (n + cols - 1) / cols;
+                let strip_h = if num_rows == 1 {
+                    avail.y.max(460.0)
                 } else {
-                    ((avail.x - gap * 4.0) / 5.0).floor().max(180.0)
+                    (avail.y / 2.0).max(480.0)
                 };
 
-                let mut render_track_row = |ui: &mut egui::Ui, range: std::ops::Range<usize>| {
-                    ui.horizontal_top(|ui| {
-                        ui.spacing_mut().item_spacing.x = gap;
-                        for i in range {
-                            let tel = self
-                                .telemetry
-                                .tracks
-                                .get(i)
-                                .copied()
-                                .unwrap_or_default();
-                            let is_focused = self.focused_track == i;
-                            let is_active = matches!(
-                                tel.state,
-                                TrackState::Recording
-                                    | TrackState::Overdubbing
-                                    | TrackState::Playing
-                                    | TrackState::WaitingToRec
-                                    | TrackState::WaitingToStop
-                            );
-                            let accent = state_color(tel.state);
-                            let border_col = if is_active {
-                                accent.gamma_multiply(0.75)
-                            } else if is_focused {
-                                Color32::from_rgb(235, 36, 42).gamma_multiply(0.85)
-                            } else {
-                                Color32::from_rgb(44, 46, 52)
-                            };
-                            let top_bar_col = if is_active {
-                                accent
-                            } else if is_focused {
-                                Color32::from_rgb(235, 36, 42)
-                            } else {
-                                Color32::from_rgb(56, 58, 66)
-                            };
-
-                            egui::Frame::none()
-                                .fill(Color32::from_rgb(24, 25, 29))
-                                .stroke(Stroke::new(
-                                    if is_focused || is_active {
-                                        1.5_f32
-                                    } else {
-                                        1.0_f32
-                                    },
-                                    border_col,
-                                ))
-                                .rounding(Rounding::same(10.0))
-                                .inner_margin(egui::Margin::symmetric(8.0, 9.0))
-                                .show(ui, |ui| {
-                                    ui.vertical(|ui| {
-                                    let card_inner_w = (col_w - 20.0).max(130.0);
-                                    ui.set_width(card_inner_w);
-                                    ui.spacing_mut().item_spacing.y = 5.0;
-
-                                    // Top LED accent strip + channel header (crisp Boss white/red silkscreen)
-                                    draw_card_accent_bar(ui, top_bar_col, is_active || is_focused);
-                                    ui.horizontal(|ui| {
-                                        ui.label(
-                                            RichText::new(format!("CH {}", i + 1))
-                                                .strong()
-                                                .size(11.0)
-                                                .color(if is_focused {
-                                                    Color32::from_rgb(248, 250, 252)
-                                                } else {
-                                                    Color32::from_rgb(162, 166, 174)
-                                                }),
+                egui::ScrollArea::vertical()
+                    .auto_shrink([false, false])
+                    .show(ui, |ui| {
+                        let mut row_start = 0;
+                        while row_start < n {
+                            let row_end = (row_start + cols).min(n);
+                            ui.horizontal_top(|ui| {
+                                ui.spacing_mut().item_spacing = Vec2::ZERO;
+                                for idx in row_start..row_end {
+                                    if idx > row_start {
+                                        draw_vertical_seam(ui, strip_h);
+                                    }
+                                    if idx < self.num_tracks() {
+                                        ui.allocate_ui_with_layout(
+                                            Vec2::new(strip_w, strip_h),
+                                            egui::Layout::top_down(egui::Align::Min),
+                                            |ui| {
+                                                self.render_channel_strip(ui, idx, strip_w, strip_h);
+                                            },
                                         );
-                                        if tel.loop_sync {
-                                            ui.label(
-                                                RichText::new("SYNC")
-                                                    .size(9.5)
-                                                    .color(Color32::from_rgb(210, 214, 222).gamma_multiply(0.75)),
-                                            );
-                                        }
-                                        if num_tracks > 1 {
-                                            ui.with_layout(
-                                                egui::Layout::right_to_left(egui::Align::Center),
-                                                |ui| {
-                                                    if ui
-                                                        .add(
-                                                            egui::Button::new(
-                                                                RichText::new("x")
-                                                                    .strong()
-                                                                    .size(11.0)
-                                                                    .color(Color32::from_rgb(148, 163, 184)),
-                                                            )
-                                                            .fill(Color32::TRANSPARENT)
-                                                            .rounding(Rounding::same(4.0))
-                                                            .min_size(Vec2::splat(18.0)),
-                                                        )
-                                                        .on_hover_text("Remove channel")
-                                                        .clicked()
-                                                    {
-                                                        remove_idx = Some(i);
-                                                    }
-                                                },
-                                            );
-                                        }
-                                    });
-
-                                    // Glowing Loop Wheel
-                                    let wheel_size = (card_inner_w - 18.0).clamp(112.0, 168.0);
-                                    ui.vertical_centered(|ui| {
-                                        if draw_loop_wheel(
-                                            ui,
-                                            i + 1,
-                                            tel.state,
-                                            tel.playhead_norm,
-                                            tel.loop_seconds,
-                                            tel.reverse,
-                                            tel.one_shot,
-                                            wheel_size,
-                                        )
-                                        .clicked()
-                                        {
-                                            self.focused_track = i;
-                                            self.audio.send_command(EngineCommand::TrackAction(
-                                                i,
-                                                TrackCmd::RecPlayDub,
-                                            ));
-                                        }
-                                    });
-
-                                    // Primary REC / PLAY / DUB + STOP buttons
-                                    let (btn_text, btn_col, btn_border) = match tel.state {
-                                        TrackState::Empty => (
-                                            "REC",
-                                            Color32::from_rgb(175, 28, 34),
-                                            Color32::from_rgb(239, 68, 68).gamma_multiply(0.6),
-                                        ),
-                                        TrackState::WaitingToRec => (
-                                            "WAIT",
-                                            Color32::from_rgb(161, 98, 7),
-                                            Color32::from_rgb(250, 204, 21).gamma_multiply(0.6),
-                                        ),
-                                        TrackState::Recording => (
-                                            "PLAY",
-                                            Color32::from_rgb(21, 118, 56),
-                                            Color32::from_rgb(34, 197, 94).gamma_multiply(0.65),
-                                        ),
-                                        TrackState::Playing => {
-                                            if tel.one_shot {
-                                                (
-                                                    "HIT",
-                                                    Color32::from_rgb(126, 34, 206),
-                                                    Color32::from_rgb(192, 132, 252).gamma_multiply(0.65),
-                                                )
-                                            } else {
-                                                (
-                                                    "DUB",
-                                                    Color32::from_rgb(180, 83, 9),
-                                                    Color32::from_rgb(251, 191, 36).gamma_multiply(0.6),
-                                                )
-                                            }
-                                        }
-                                        TrackState::Overdubbing => (
-                                            "PLAY",
-                                            Color32::from_rgb(21, 118, 56),
-                                            Color32::from_rgb(34, 197, 94).gamma_multiply(0.65),
-                                        ),
-                                        TrackState::WaitingToStop => (
-                                            "PLAY",
-                                            Color32::from_rgb(21, 118, 56),
-                                            Color32::from_rgb(34, 197, 94).gamma_multiply(0.65),
-                                        ),
-                                        TrackState::Stopped => {
-                                            if tel.one_shot {
-                                                (
-                                                    "HIT",
-                                                    Color32::from_rgb(126, 34, 206),
-                                                    Color32::from_rgb(192, 132, 252).gamma_multiply(0.65),
-                                                )
-                                            } else {
-                                                (
-                                                    "PLAY",
-                                                    Color32::from_rgb(21, 118, 56),
-                                                    Color32::from_rgb(34, 197, 94).gamma_multiply(0.65),
-                                                )
-                                            }
-                                        }
-                                    };
-
-                                    let rec_key = self.key_short(BindableAction::TrackRecDub(i));
-                                    let oneshot_key = self.key_short(BindableAction::TrackOneShot(i));
-                                    let stop_key = self.key_short(BindableAction::TrackStop(i));
-                                    let undo_key = self.key_short(BindableAction::TrackUndo(i));
-                                    let clr_key = self.key_short(BindableAction::TrackClear(i));
-
-                                    ui.horizontal(|ui| {
-                                        ui.spacing_mut().item_spacing.x = 5.0;
-                                        let primary_w = ((card_inner_w - 5.0) * 0.62).floor();
-                                        let stop_w = (card_inner_w - 5.0 - primary_w).max(46.0);
-                                        let is_lit_primary = matches!(
-                                            tel.state,
-                                            TrackState::Recording
-                                                | TrackState::Playing
-                                                | TrackState::Overdubbing
-                                                | TrackState::WaitingToRec
-                                                | TrackState::WaitingToStop
-                                        );
-                                        if draw_hw_pad(
-                                            ui,
-                                            &rec_key,
-                                            btn_text,
-                                            Vec2::new(primary_w, 36.0),
-                                            btn_col,
-                                            btn_border,
-                                            is_lit_primary,
-                                            true,
-                                        )
-                                        .clicked()
-                                        {
-                                            self.focused_track = i;
-                                            self.audio.send_command(EngineCommand::TrackAction(
-                                                i,
-                                                TrackCmd::RecPlayDub,
-                                            ));
-                                        }
-                                        if draw_hw_pad(
-                                            ui,
-                                            &stop_key,
-                                            "■",
-                                            Vec2::new(stop_w, 36.0),
-                                            Color32::from_rgb(38, 42, 52),
-                                            Color32::from_rgb(100, 108, 126),
-                                            false,
-                                            true,
-                                        )
-                                        .on_hover_text(format!("Stop Track {} ([{stop_key}])", i + 1))
-                                        .clicked()
-                                        {
-                                            self.focused_track = i;
-                                            self.audio.send_command(EngineCommand::TrackAction(
-                                                i,
-                                                TrackCmd::Stop,
-                                            ));
-                                        }
-                                    });
-
-                                    // Dedicated One-Shot MPC Trigger Pad (Boss crimson backlit pad)
-                                    let has_audio = tel.loop_seconds > 0.0;
-                                    let os_resp = draw_hw_pad(
-                                        ui,
-                                        &oneshot_key,
-                                        "ONE-SHOT",
-                                        Vec2::new(card_inner_w, 31.0),
-                                        Color32::from_rgb(44, 46, 52),
-                                        Color32::from_rgb(235, 36, 42),
-                                        has_audio && tel.state == TrackState::Playing && tel.one_shot,
-                                        has_audio,
-                                    )
-                                    .on_hover_text("Play once from start (restarts if hit again)");
-                                    let pressed_now = os_resp.hovered()
-                                        && ui.input(|ip| ip.pointer.primary_pressed());
-                                    if pressed_now
-                                        || os_resp.clicked()
-                                            && !ui.input(|ip| ip.pointer.any_released())
-                                    {
-                                        self.focused_track = i;
-                                        self.audio.send_command(EngineCommand::TrackAction(
-                                            i,
-                                            TrackCmd::TriggerOneShot,
-                                        ));
                                     }
-
-                                    // Equal-width Undo / Redo / Clear row
-                                    let third_w = ((card_inner_w - 8.0) / 3.0).floor();
-                                    let last_w = (card_inner_w - 8.0 - third_w * 2.0).max(third_w);
-                                    ui.horizontal(|ui| {
-                                        ui.spacing_mut().item_spacing.x = 4.0;
-                                        if ui
-                                            .add_enabled(
-                                                tel.undo_depth > 0,
-                                                egui::Button::new(
-                                                    RichText::new(format!(
-                                                        "[{undo_key}] U{}",
-                                                        tel.undo_depth
-                                                    ))
-                                                    .size(10.5),
-                                                )
-                                                .fill(Color32::from_rgb(31, 37, 49))
-                                                .stroke(Stroke::new(1.0_f32, Color32::from_rgb(48, 56, 72)))
-                                                .rounding(Rounding::same(5.0))
-                                                .min_size(Vec2::new(third_w, 24.0)),
-                                            )
-                                            .on_hover_text("Undo last overdub")
-                                            .clicked()
-                                        {
-                                            self.focused_track = i;
-                                            self.audio.send_command(EngineCommand::TrackAction(
-                                                i,
-                                                TrackCmd::Undo,
-                                            ));
-                                        }
-                                        if ui
-                                            .add_enabled(
-                                                tel.redo_depth > 0,
-                                                egui::Button::new(
-                                                    RichText::new(format!("R{}", tel.redo_depth))
-                                                        .size(10.5),
-                                                )
-                                                .fill(Color32::from_rgb(31, 37, 49))
-                                                .stroke(Stroke::new(1.0_f32, Color32::from_rgb(48, 56, 72)))
-                                                .rounding(Rounding::same(5.0))
-                                                .min_size(Vec2::new(third_w, 24.0)),
-                                            )
-                                            .on_hover_text("Redo")
-                                            .clicked()
-                                        {
-                                            self.focused_track = i;
-                                            self.audio.send_command(EngineCommand::TrackAction(
-                                                i,
-                                                TrackCmd::Redo,
-                                            ));
-                                        }
-                                        if ui
-                                            .add_sized(
-                                                [last_w, 24.0],
-                                                egui::Button::new(
-                                                    RichText::new(format!("[{clr_key}] CLR"))
-                                                        .size(10.5)
-                                                        .color(Color32::from_rgb(248, 180, 180)),
-                                                )
-                                                .fill(Color32::from_rgb(44, 28, 32))
-                                                .stroke(Stroke::new(
-                                                    1.0_f32,
-                                                    Color32::from_rgb(127, 45, 52),
-                                                ))
-                                                .rounding(Rounding::same(5.0)),
-                                            )
-                                            .on_hover_text("Clear track")
-                                            .clicked()
-                                        {
-                                            self.focused_track = i;
-                                            self.audio.send_command(EngineCommand::TrackAction(
-                                                i,
-                                                TrackCmd::Clear,
-                                            ));
-                                        }
-                                    });
-
-                                    // Equal-width Mode toggles: REV / 1-SHOT / SYNC
-                                    ui.horizontal(|ui| {
-                                        ui.spacing_mut().item_spacing.x = 4.0;
-                                        if toggle_chip(
-                                            ui,
-                                            tel.reverse,
-                                            "REV",
-                                            Color32::from_rgb(255, 152, 24),
-                                            Vec2::new(third_w, 23.0),
-                                        )
-                                        .on_hover_text("Reverse playback")
-                                        .clicked()
-                                        {
-                                            self.audio.send_command(EngineCommand::SetTrackReverse(
-                                                i,
-                                                !tel.reverse,
-                                            ));
-                                        }
-                                        if toggle_chip(
-                                            ui,
-                                            tel.one_shot,
-                                            "1-SHOT",
-                                            Color32::from_rgb(235, 36, 42),
-                                            Vec2::new(third_w, 23.0),
-                                        )
-                                        .on_hover_text("Toggle MPC one-shot mode")
-                                        .clicked()
-                                        {
-                                            self.audio.send_command(EngineCommand::SetTrackOneShot(
-                                                i,
-                                                !tel.one_shot,
-                                            ));
-                                        }
-                                        if toggle_chip(
-                                            ui,
-                                            tel.loop_sync,
-                                            "SYNC",
-                                            Color32::from_rgb(232, 235, 240),
-                                            Vec2::new(last_w, 23.0),
-                                        )
-                                        .on_hover_text("Sync loop length to master track")
-                                        .clicked()
-                                        {
-                                            self.audio.send_command(EngineCommand::SetTrackLoopSync(
-                                                i,
-                                                !tel.loop_sync,
-                                            ));
-                                        }
-                                    });
-
-                                    ui.add_space(2.0);
-
-                                    // Segmented stereo peak meter
-                                    draw_stereo_meter(
-                                        ui,
-                                        tel.peak_l,
-                                        tel.peak_r,
-                                        card_inner_w,
-                                        14.0,
-                                    );
-
-                                    // Aligned hardware Volume & Pan faders
-                                    if draw_hw_fader(
-                                        ui,
-                                        "Vol",
-                                        &mut self.track_volumes[i],
-                                        0.0..=1.2,
-                                        0.85,
-                                        card_inner_w,
-                                        if is_active {
-                                            accent
-                                        } else {
-                                            Color32::from_rgb(220, 224, 232)
-                                        },
-                                        false,
-                                        |v| format!("{:.0}%", v * 100.0),
-                                        "Track output volume (double-click to reset)",
-                                    ) {
-                                        self.audio.send_command(EngineCommand::SetTrackVolume(
-                                            i,
-                                            self.track_volumes[i],
-                                        ));
-                                    }
-                                    if draw_hw_fader(
-                                        ui,
-                                        "Pan",
-                                        &mut self.track_pans[i],
-                                        -1.0..=1.0,
-                                        0.0,
-                                        card_inner_w,
-                                        Color32::from_rgb(196, 200, 208),
-                                        true,
-                                        format_pan,
-                                        "Stereo panning (double-click to center)",
-                                    ) {
-                                        self.audio.send_command(EngineCommand::SetTrackPan(
-                                            i,
-                                            self.track_pans[i],
-                                        ));
-                                    }
-
-                                    // Track FX drawer toggle
-                                    let trk_fx_active = is_fx_active(&self.track_fx[i]);
-                                    let trk_fx_label = if trk_fx_active {
-                                        "Track FX •"
-                                    } else {
-                                        "Track FX"
-                                    };
-                                    if toggle_chip(
-                                        ui,
-                                        self.track_fx_open[i] || trk_fx_active,
-                                        trk_fx_label,
-                                        Color32::from_rgb(235, 36, 42),
-                                        Vec2::new(card_inner_w, 22.0),
-                                    )
-                                    .clicked()
-                                    {
-                                        self.track_fx_open[i] = !self.track_fx_open[i];
-                                    }
-
-                                    if self.track_fx_open[i] {
-                                        egui::Frame::none()
-                                            .fill(Color32::from_rgb(13, 16, 23))
-                                            .stroke(Stroke::new(
-                                                1.0_f32,
-                                                Color32::from_rgb(36, 44, 58),
-                                            ))
-                                            .rounding(Rounding::same(6.0))
-                                            .inner_margin(egui::Margin::same(6.0))
-                                            .show(ui, |ui| {
-                                                let fx_w = (card_inner_w - 14.0).max(110.0);
-                                                let mut changed = false;
-                                                let fx = &mut self.track_fx[i];
-                                                changed |= draw_hw_fader(
-                                                    ui,
-                                                    "Flt",
-                                                    &mut fx.filter_cutoff,
-                                                    -1.0..=1.0,
-                                                    0.0,
-                                                    fx_w,
-                                                    Color32::from_rgb(56, 189, 248),
-                                                    true,
-                                                    format_filter,
-                                                    "DJ filter (-LPF / 0 OFF / +HPF)",
-                                                );
-                                                changed |= draw_hw_fader(
-                                                    ui,
-                                                    "Dly",
-                                                    &mut fx.delay_mix,
-                                                    0.0..=1.0,
-                                                    0.0,
-                                                    fx_w,
-                                                    Color32::from_rgb(245, 158, 11),
-                                                    false,
-                                                    |v| format!("{:.0}%", v * 100.0),
-                                                    "Stereo delay mix",
-                                                );
-                                                changed |= draw_hw_fader(
-                                                    ui,
-                                                    "Rev",
-                                                    &mut fx.reverb_mix,
-                                                    0.0..=1.0,
-                                                    0.0,
-                                                    fx_w,
-                                                    Color32::from_rgb(168, 85, 247),
-                                                    false,
-                                                    |v| format!("{:.0}%", v * 100.0),
-                                                    "Stereo reverb mix",
-                                                );
-                                                if changed {
-                                                    self.audio.send_command(
-                                                        EngineCommand::SetTrackFx(i, *fx),
-                                                    );
-                                                }
-                                            });
-                                    }
-                                    });
-                                });
+                                }
+                            });
+                            if row_end < n {
+                                let r = ui.max_rect();
+                                ui.painter().line_segment(
+                                    [egui::Pos2::new(r.min.x, r.max.y), egui::Pos2::new(r.max.x, r.max.y)],
+                                    Stroke::new(1.0_f32, SEAM),
+                                );
+                            }
+                            row_start = row_end;
                         }
                     });
-                };
-
-                if num_tracks <= 5 {
-                    render_track_row(ui, 0..num_tracks);
-                } else {
-                    egui::ScrollArea::vertical()
-                        .auto_shrink([false, false])
-                        .show(ui, |ui| {
-                            for start in (0..num_tracks).step_by(5) {
-                                let end = (start + 5).min(num_tracks);
-                                render_track_row(ui, start..end);
-                                if end < num_tracks {
-                                    ui.add_space(gap);
-                                }
-                            }
-                        });
-                }
             });
-        if let Some(idx) = remove_idx {
-            self.remove_channel(idx);
-        }
 
         // Keybinds modal
         if self.show_keybinds {
@@ -1676,18 +1608,18 @@ impl eframe::App for LoopstationApp {
                 .resizable(false)
                 .frame(
                     egui::Frame::window(&ctx.style())
-                        .fill(Color32::from_rgb(16, 20, 28))
-                        .stroke(Stroke::new(1.0_f32, Color32::from_rgb(48, 56, 74)))
-                        .rounding(Rounding::same(10.0))
+                        .fill(PANEL_BG)
+                        .stroke(Stroke::new(1.0_f32, SEAM))
+                        .rounding(Rounding::same(4.0))
                         .inner_margin(egui::Margin::same(12.0)),
                 )
                 .show(ctx, |ui| {
                     ui.label(
                         RichText::new(
-                            "Click any keycap button and press a key to rebind (Esc cancels).",
+                            "Click any key button and press a key to rebind (Esc cancels).",
                         )
-                        .size(12.0)
-                        .color(Color32::from_rgb(148, 163, 184)),
+                        .size(11.5)
+                        .color(SILKSCREEN_DIM),
                     );
                     ui.add_space(8.0);
                     egui::ScrollArea::vertical().max_height(380.0).show(ui, |ui| {
@@ -1702,7 +1634,7 @@ impl eframe::App for LoopstationApp {
                                     let is_waiting = self.rebinding_idx == Some(idx);
                                     let is_bound = self.keybinds[idx].key.is_some();
                                     let btn_lbl = if is_waiting {
-                                        "Press any key...".to_string()
+                                        "Press key...".to_string()
                                     } else {
                                         self.keybinds[idx]
                                             .key
@@ -1710,36 +1642,28 @@ impl eframe::App for LoopstationApp {
                                             .unwrap_or_else(|| "Unbound".to_string())
                                     };
                                     let (fill, stroke, fg) = if is_waiting {
-                                        (
-                                            Color32::from_rgb(30, 64, 175),
-                                            Color32::from_rgb(96, 165, 250),
-                                            Color32::WHITE,
-                                        )
+                                        (BOSS_RED.gamma_multiply(0.35), BOSS_RED, Color32::WHITE)
                                     } else if is_bound {
                                         (
-                                            Color32::from_rgb(32, 39, 52),
-                                            Color32::from_rgb(66, 77, 98),
-                                            Color32::from_rgb(241, 245, 249),
+                                            Color32::from_rgb(34, 36, 40),
+                                            Color32::from_rgb(66, 68, 76),
+                                            SILKSCREEN,
                                         )
                                     } else {
-                                        (
-                                            Color32::from_rgb(22, 26, 35),
-                                            Color32::from_rgb(44, 52, 68),
-                                            Color32::from_rgb(100, 116, 139),
-                                        )
+                                        (WELL_BG, SEAM, SILKSCREEN_DIM)
                                     };
                                     if ui
                                         .add(
                                             egui::Button::new(
                                                 RichText::new(btn_lbl)
                                                     .monospace()
-                                                    .size(11.5)
+                                                    .size(11.0)
                                                     .color(fg),
                                             )
                                             .fill(fill)
                                             .stroke(Stroke::new(1.0_f32, stroke))
-                                            .rounding(Rounding::same(5.0))
-                                            .min_size(Vec2::new(104.0, 22.0)),
+                                            .rounding(Rounding::same(2.0))
+                                            .min_size(Vec2::new(96.0, 21.0)),
                                         )
                                         .clicked()
                                     {
@@ -1763,20 +1687,18 @@ impl eframe::App for LoopstationApp {
     }
 }
 
-fn group_frame() -> egui::Frame {
-    egui::Frame::none()
-        .fill(Color32::from_rgb(16, 17, 20))
-        .stroke(Stroke::new(1.0_f32, Color32::from_rgb(44, 46, 52)))
-        .rounding(Rounding::same(6.0))
-        .inner_margin(egui::Margin::symmetric(8.0, 4.0))
+fn draw_vertical_seam(ui: &mut egui::Ui, height: f32) {
+    let (rect, _) = ui.allocate_exact_size(Vec2::new(1.0, height), egui::Sense::hover());
+    ui.painter().rect_filled(rect, Rounding::ZERO, SEAM);
 }
 
-fn lcd_frame() -> egui::Frame {
-    egui::Frame::none()
-        .fill(Color32::from_rgb(9, 10, 12))
-        .stroke(Stroke::new(1.0_f32, Color32::from_rgb(68, 72, 80)))
-        .rounding(Rounding::same(5.0))
-        .inner_margin(egui::Margin::symmetric(8.0, 4.0))
+fn short_label(s: &str, max_chars: usize) -> String {
+    if s.chars().count() <= max_chars {
+        s.to_string()
+    } else {
+        let truncated: String = s.chars().take(max_chars.saturating_sub(1)).collect();
+        format!("{truncated}…")
+    }
 }
 
 fn is_fx_active(fx: &FxSettings) -> bool {
@@ -1803,9 +1725,9 @@ fn format_pan(pan: f32) -> String {
 
 fn format_filter(cutoff: f32) -> String {
     if cutoff < -0.02 {
-        format!("LP{:.0}", -cutoff * 100.0)
+        format!("L{:.0}", -cutoff * 100.0)
     } else if cutoff > 0.02 {
-        format!("HP{:.0}", cutoff * 100.0)
+        format!("H{:.0}", cutoff * 100.0)
     } else {
         "OFF".to_string()
     }
@@ -1832,44 +1754,44 @@ fn format_key(key: Key) -> String {
     }
 }
 
-fn configure_dark_studio_theme(ctx: &egui::Context) {
+fn configure_hardware_theme(ctx: &egui::Context) {
     let mut style = (*ctx.style()).clone();
-    style.spacing.button_padding = Vec2::new(7.0, 4.0);
-    style.spacing.slider_rail_height = 5.5;
-    style.spacing.interact_size.y = 22.0;
+    style.spacing.button_padding = Vec2::new(6.0, 3.0);
+    style.spacing.slider_rail_height = 5.0;
+    style.spacing.interact_size.y = 20.0;
 
     let mut visuals = egui::Visuals::dark();
-    visuals.window_fill = Color32::from_rgb(22, 23, 26);
-    visuals.panel_fill = Color32::from_rgb(14, 15, 17);
-    visuals.extreme_bg_color = Color32::from_rgb(9, 10, 12);
-    visuals.faint_bg_color = Color32::from_rgb(26, 27, 31);
-    visuals.override_text_color = Some(Color32::from_rgb(236, 238, 242));
+    visuals.window_fill = PANEL_BG;
+    visuals.panel_fill = CHASSIS_BG;
+    visuals.extreme_bg_color = WELL_BG;
+    visuals.faint_bg_color = Color32::from_rgb(26, 28, 32);
+    visuals.override_text_color = Some(SILKSCREEN);
 
-    visuals.window_rounding = Rounding::same(9.0);
-    visuals.window_stroke = Stroke::new(1.0_f32, Color32::from_rgb(56, 58, 64));
-    visuals.menu_rounding = Rounding::same(6.0);
+    visuals.window_rounding = Rounding::same(4.0);
+    visuals.window_stroke = Stroke::new(1.0_f32, SEAM);
+    visuals.menu_rounding = Rounding::same(2.0);
 
-    visuals.widgets.noninteractive.bg_fill = Color32::from_rgb(24, 25, 29);
-    visuals.widgets.noninteractive.bg_stroke = Stroke::new(1.0_f32, Color32::from_rgb(44, 46, 52));
-    visuals.widgets.noninteractive.rounding = Rounding::same(5.0);
+    visuals.widgets.noninteractive.bg_fill = PANEL_BG;
+    visuals.widgets.noninteractive.bg_stroke = Stroke::new(1.0_f32, SEAM);
+    visuals.widgets.noninteractive.rounding = Rounding::same(2.0);
 
-    visuals.widgets.inactive.bg_fill = Color32::from_rgb(33, 35, 40);
-    visuals.widgets.inactive.weak_bg_fill = Color32::from_rgb(33, 35, 40);
+    visuals.widgets.inactive.bg_fill = Color32::from_rgb(32, 34, 38);
+    visuals.widgets.inactive.weak_bg_fill = Color32::from_rgb(32, 34, 38);
     visuals.widgets.inactive.bg_stroke = Stroke::new(1.0_f32, Color32::from_rgb(56, 58, 66));
-    visuals.widgets.inactive.rounding = Rounding::same(5.0);
+    visuals.widgets.inactive.rounding = Rounding::same(2.0);
 
     visuals.widgets.hovered.bg_fill = Color32::from_rgb(44, 46, 52);
     visuals.widgets.hovered.weak_bg_fill = Color32::from_rgb(44, 46, 52);
-    visuals.widgets.hovered.bg_stroke = Stroke::new(1.0_f32, Color32::from_rgb(112, 116, 126));
-    visuals.widgets.hovered.rounding = Rounding::same(5.0);
+    visuals.widgets.hovered.bg_stroke = Stroke::new(1.0_f32, Color32::from_rgb(108, 112, 120));
+    visuals.widgets.hovered.rounding = Rounding::same(2.0);
 
     visuals.widgets.active.bg_fill = Color32::from_rgb(56, 58, 66);
     visuals.widgets.active.weak_bg_fill = Color32::from_rgb(56, 58, 66);
-    visuals.widgets.active.bg_stroke = Stroke::new(1.0_f32, Color32::from_rgb(235, 36, 42));
-    visuals.widgets.active.rounding = Rounding::same(5.0);
+    visuals.widgets.active.bg_stroke = Stroke::new(1.0_f32, BOSS_RED);
+    visuals.widgets.active.rounding = Rounding::same(2.0);
 
-    visuals.selection.bg_fill = Color32::from_rgb(235, 36, 42);
-    visuals.selection.stroke = Stroke::new(1.0_f32, Color32::from_rgb(252, 165, 165));
+    visuals.selection.bg_fill = BOSS_RED;
+    visuals.selection.stroke = Stroke::new(1.0_f32, Color32::WHITE);
 
     style.visuals = visuals;
     ctx.set_style(style);
