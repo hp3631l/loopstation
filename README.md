@@ -16,3 +16,7 @@ A Boss RC-505 style live performance loopstation for Linux, built in Rust with `
 ```bash
 cargo run --release
 ```
+
+## Documentation
+
+See the [User Manual](USER_MANUAL.md) for setup instructions, controls, FX guide, saving loops, keyboard shortcuts, and troubleshooting.
