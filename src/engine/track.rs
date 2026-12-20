@@ -75,6 +75,13 @@ impl LoopTrack {
         self.slot_lengths[self.history_curr % NUM_HISTORY_SLOTS]
     }
 
+    /// Returns the currently active interleaved stereo (L, R) samples for this track.
+    pub fn active_samples(&self) -> &[f32] {
+        let idx = self.history_curr % NUM_HISTORY_SLOTS;
+        let len = self.slot_lengths[idx];
+        &self.slots[idx][..len * 2]
+    }
+
     pub fn undo_depth(&self) -> usize {
         self.history_curr.saturating_sub(self.history_start)
     }

@@ -171,6 +171,10 @@ impl LooperEngine {
         }
     }
 
+    pub fn sample_rate(&self) -> f32 {
+        self.sample_rate
+    }
+
     pub fn set_sample_rate(&mut self, sample_rate: f32) {
         let sr = sample_rate.max(8000.0);
         self.sample_rate = sr;

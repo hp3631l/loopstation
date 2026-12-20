@@ -1,3 +1,5 @@
+#![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
+
 mod engine;
 mod ui;
 
@@ -9,8 +11,8 @@ fn main() -> eframe::Result<()> {
         vsync: false,
         viewport: egui::ViewportBuilder::default()
             .with_title("Loopstation")
-            .with_inner_size([1120.0, 660.0])
-            .with_min_inner_size([860.0, 520.0]),
+            .with_inner_size([1180.0, 700.0])
+            .with_min_inner_size([920.0, 560.0]),
         ..Default::default()
     };
 

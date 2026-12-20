@@ -119,6 +119,60 @@ impl AudioSystem {
         latest
     }
 
+    /// Exports all non-empty tracks as stereo 16-bit PCM WAV files into ~/Music/loopstation_<ts>/.
+    pub fn save_loops_wav(&self) -> Result<String, String> {
+        let (sample_rate, snapshots): (u32, Vec<(usize, Vec<f32>)>) = {
+            let eng = self
+                .engine
+                .lock()
+                .map_err(|_| "Audio engine lock failed".to_string())?;
+            let sr = eng.sample_rate().round().max(8000.0) as u32;
+            let snaps = eng
+                .tracks
+                .iter()
+                .enumerate()
+                .filter_map(|(i, t)| {
+                    let s = t.active_samples();
+                    if s.is_empty() {
+                        None
+                    } else {
+                        Some((i + 1, s.to_vec()))
+                    }
+                })
+                .collect();
+            (sr, snaps)
+        };
+
+        if snapshots.is_empty() {
+            return Err("No recorded loops to save".to_string());
+        }
+
+        let home = std::env::var("HOME")
+            .or_else(|_| std::env::var("USERPROFILE"))
+            .unwrap_or_else(|_| ".".to_string());
+        let ts = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_secs())
+            .unwrap_or(0);
+        let dir = std::path::PathBuf::from(home)
+            .join("Music")
+            .join(format!("loopstation_{ts}"));
+        std::fs::create_dir_all(&dir)
+            .map_err(|e| format!("Failed to create folder {}: {e}", dir.display()))?;
+
+        for (track_num, samples) in &snapshots {
+            let path = dir.join(format!("track_{track_num}.wav"));
+            write_wav_stereo_i16(&path, sample_rate, samples)
+                .map_err(|e| format!("Failed to write {}: {e}", path.display()))?;
+        }
+
+        Ok(format!(
+            "Saved {} track(s) to {}",
+            snapshots.len(),
+            dir.display()
+        ))
+    }
+
     fn find_input_device(&self, name: &str) -> Option<Device> {
         self.host
             .input_devices()
@@ -473,4 +527,41 @@ fn build_low_latency_config(supported: &SupportedStreamConfig, target_frames: u3
         sample_rate: supported.sample_rate(),
         buffer_size,
     }
+}
+
+fn write_wav_stereo_i16(
+    path: &std::path::Path,
+    sample_rate: u32,
+    samples: &[f32],
+) -> std::io::Result<()> {
+    use std::io::Write;
+    let num_channels: u16 = 2;
+    let bits_per_sample: u16 = 16;
+    let byte_rate = sample_rate * num_channels as u32 * (bits_per_sample / 8) as u32;
+    let block_align = num_channels * (bits_per_sample / 8);
+    let data_bytes = (samples.len() * 2) as u32;
+    let riff_size = 36 + data_bytes;
+
+    let mut file = std::fs::File::create(path)?;
+    file.write_all(b"RIFF")?;
+    file.write_all(&riff_size.to_le_bytes())?;
+    file.write_all(b"WAVE")?;
+    file.write_all(b"fmt ")?;
+    file.write_all(&16u32.to_le_bytes())?;
+    file.write_all(&1u16.to_le_bytes())?; // PCM
+    file.write_all(&num_channels.to_le_bytes())?;
+    file.write_all(&sample_rate.to_le_bytes())?;
+    file.write_all(&byte_rate.to_le_bytes())?;
+    file.write_all(&block_align.to_le_bytes())?;
+    file.write_all(&bits_per_sample.to_le_bytes())?;
+    file.write_all(b"data")?;
+    file.write_all(&data_bytes.to_le_bytes())?;
+
+    let mut buf = Vec::with_capacity(samples.len() * 2);
+    for &s in samples {
+        let clamped = (s.clamp(-1.0, 1.0) * i16::MAX as f32) as i16;
+        buf.extend_from_slice(&clamped.to_le_bytes());
+    }
+    file.write_all(&buf)?;
+    Ok(())
 }

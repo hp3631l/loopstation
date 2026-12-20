@@ -1,0 +1,158 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build-linux:
+    name: Build Linux AppImage
+    runs-on: ubuntu-22.04
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install Linux build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            libasound2-dev \
+            pkg-config \
+            libxkbcommon-dev \
+            libwayland-dev \
+            libx11-dev \
+            libxcursor-dev \
+            libxrandr-dev \
+            libxi-dev \
+            libgl1-mesa-dev \
+            file \
+            curl
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache Cargo dependencies
+        uses: Swatinem/rust-cache@v2
+
+      - name: Run tests
+        run: cargo test --locked
+
+      - name: Build release binary
+        run: cargo build --release --locked
+
+      - name: Package AppImage
+        run: |
+          set -euo pipefail
+          APPDIR="$PWD/AppDir"
+          rm -rf "$APPDIR"
+          mkdir -p "$APPDIR/usr/bin"
+
+          cp target/release/loopstation "$APPDIR/usr/bin/loopstation"
+          chmod +x "$APPDIR/usr/bin/loopstation"
+
+          cat > "$APPDIR/AppRun" <<'EOF'
+          #!/bin/sh
+          HERE="$(dirname "$(readlink -f "$0")")"
+          exec "$HERE/usr/bin/loopstation" "$@"
+          EOF
+          chmod +x "$APPDIR/AppRun"
+
+          cat > "$APPDIR/loopstation.desktop" <<'EOF'
+          [Desktop Entry]
+          Name=Loopstation
+          Comment=Boss RC-505 style live performance loopstation
+          Exec=loopstation
+          Icon=loopstation
+          Terminal=false
+          Type=Application
+          Categories=AudioVideo;Audio;Music;
+          EOF
+
+          cat > "$APPDIR/loopstation.svg" <<'EOF'
+          <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 256 256">
+            <rect width="256" height="256" rx="40" fill="#141518"/>
+            <rect x="16" y="16" width="224" height="224" rx="28" fill="#1E2024" stroke="#363940" stroke-width="4"/>
+            <circle cx="128" cy="128" r="78" fill="#0E0F11" stroke="#EB242A" stroke-width="14"/>
+            <circle cx="128" cy="128" r="54" fill="none" stroke="#1CD460" stroke-width="6" stroke-dasharray="18 10"/>
+            <circle cx="128" cy="128" r="22" fill="#EB242A"/>
+          </svg>
+          EOF
+
+          curl -fsSL -o appimagetool \
+            https://github.com/AppImage/appimagetool/releases/download/continuous/appimagetool-x86_64.AppImage
+          chmod +x appimagetool
+
+          mkdir -p dist
+          APPIMAGE_EXTRACT_AND_RUN=1 ARCH=x86_64 ./appimagetool "$APPDIR" dist/loopstation-x86_64.AppImage
+          chmod +x dist/loopstation-x86_64.AppImage
+          (cd dist && sha256sum loopstation-x86_64.AppImage > loopstation-x86_64.AppImage.sha256)
+          ls -lh dist/
+
+      - name: Upload Linux AppImage artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: linux-appimage
+          path: dist/*
+
+  build-windows:
+    name: Build Windows EXE
+    runs-on: windows-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache Cargo dependencies
+        uses: Swatinem/rust-cache@v2
+
+      - name: Run tests
+        run: cargo test --locked
+
+      - name: Build release binary
+        run: cargo build --release --locked
+
+      - name: Package Windows executable
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force -Path dist | Out-Null
+          Copy-Item target/release/loopstation.exe dist/Loopstation.exe
+          Compress-Archive -Path dist/Loopstation.exe -DestinationPath dist/loopstation-windows.zip -Force
+          $hash = (Get-FileHash -Path dist/loopstation-windows.zip -Algorithm SHA256).Hash.ToLower()
+          "$hash  loopstation-windows.zip" | Out-File -FilePath dist/loopstation-windows.zip.sha256 -Encoding ascii -NoNewline
+          Get-ChildItem dist/
+
+      - name: Upload Windows EXE artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: windows-exe
+          path: dist/*
+
+  release:
+    name: Publish GitHub Release
+    needs: [build-linux, build-windows]
+    if: startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-22.04
+    steps:
+      - name: Download build artifacts
+        uses: actions/download-artifact@v4
+        with:
+          path: release-assets
+          merge-multiple: true
+
+      - name: List release assets
+        run: ls -lh release-assets/
+
+      - name: Create GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          name: "${{ github.ref_name }} - RC-505mkII Hardware UI, Input FX & Sub Octave"
+          generate_release_notes: true
+          make_latest: true
+          files: release-assets/*
