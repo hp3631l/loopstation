@@ -35,6 +35,7 @@ pub struct LoopTrack {
     history_end: usize,
 
     pub playhead: usize,
+    pub overdub_latency_frames: usize,
     pub peak_l: f32,
     pub peak_r: f32,
 }
@@ -61,6 +62,7 @@ impl LoopTrack {
             history_curr: 0,
             history_end: 0,
             playhead: 0,
+            overdub_latency_frames: 0,
             peak_l: 0.0,
             peak_r: 0.0,
         }
@@ -266,10 +268,25 @@ impl LoopTrack {
                 let mut r = self.slots[slot_idx][read_pos * 2 + 1];
 
                 if self.state == TrackState::Overdubbing {
-                    self.slots[slot_idx][read_pos * 2] = (l + in_l).clamp(-1.5, 1.5);
-                    self.slots[slot_idx][read_pos * 2 + 1] = (r + in_r).clamp(-1.5, 1.5);
-                    l = self.slots[slot_idx][read_pos * 2];
-                    r = self.slots[slot_idx][read_pos * 2 + 1];
+                    let offset = self.overdub_latency_frames % len;
+                    let write_pos = if offset == 0 {
+                        read_pos
+                    } else {
+                        let p = (self.playhead + len - offset) % len;
+                        if self.reverse {
+                            len - 1 - p
+                        } else {
+                            p
+                        }
+                    };
+                    self.slots[slot_idx][write_pos * 2] =
+                        (self.slots[slot_idx][write_pos * 2] + in_l).clamp(-1.5, 1.5);
+                    self.slots[slot_idx][write_pos * 2 + 1] =
+                        (self.slots[slot_idx][write_pos * 2 + 1] + in_r).clamp(-1.5, 1.5);
+                    if offset == 0 {
+                        l = self.slots[slot_idx][read_pos * 2];
+                        r = self.slots[slot_idx][read_pos * 2 + 1];
+                    }
                 }
 
                 self.playhead += 1;

@@ -44,6 +44,7 @@ pub enum EngineCommand {
     SetMonitorEnabled(bool),
     SetInputFx(FxSettings),
     SetMasterVolume(f32),
+    SetOverdubLatencyMs(f32),
     TapTempo(f64), // timestamp in seconds
     StopAll,
     StartAll,
@@ -279,6 +280,12 @@ impl LooperEngine {
             }
             EngineCommand::SetMasterVolume(v) => {
                 self.master_volume = v.clamp(0.0, 1.5);
+            }
+            EngineCommand::SetOverdubLatencyMs(ms) => {
+                let frames = ((ms.clamp(0.0, 200.0) * 0.001) * self.sample_rate).round() as usize;
+                for t in &mut self.tracks {
+                    t.overdub_latency_frames = frames;
+                }
             }
             EngineCommand::TapTempo(now_secs) => {
                 if let Some(prev) = self.last_tap_time {

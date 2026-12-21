@@ -212,7 +212,8 @@ class MainActivity : AppCompatActivity() {
             null
         } ?: 192
         val safeRate = if (sr in 44100..48000) sr else 48000
-        val safeBurst = burst.coerceIn(64, 512)
+        // Floor burst at 192 frames (4 ms @ 48 kHz) to match wired headset HAL frame count cleanly
+        val safeBurst = burst.coerceIn(192, 512)
         return Pair(safeRate, safeBurst)
     }
 
@@ -225,8 +226,8 @@ class MainActivity : AppCompatActivity() {
                 AudioFormat.ENCODING_PCM_16BIT
             )
             if (minBytes <= 0) continue
-            // Request a tight 2-burst buffer first to hit the FAST|RAW mixer (instead of 101ms normal mixer!)
-            val fastBufBytes = burstFrames * 2 * 2 * 2 // 2 bursts * stereo * 16-bit
+            // Request a tight 3-burst buffer (~12ms @ 192 frames) for FAST|RAW without underruns
+            val fastBufBytes = burstFrames * 3 * 2 * 2 // 3 bursts * stereo * 16-bit
             val safeBufBytes = maxOf(minBytes, burstFrames * 2 * 2 * 4)
             val candidates = listOf(
                 Pair(fastBufBytes, "F"),
@@ -318,6 +319,8 @@ class MainActivity : AppCompatActivity() {
                     return@Thread
                 }
                 NativeEngine.setSampleRate(rate.toFloat())
+                // Default round-trip overdub latency compensation (matches measured wired headset path)
+                NativeEngine.setGlobalFloat(4, 55f)
                 engineReady = true
             } catch (e: Throwable) {
                 outStatusText = "JNI ERR: ${e.message}"
@@ -755,6 +758,9 @@ class MainActivity : AppCompatActivity() {
         ioRow.addView(makeSliderRow("MSTR", 90, 150, outMeter) { v ->
             if (engineReady) NativeEngine.setGlobalFloat(NativeEngine.GFLOAT_MASTER_VOL, v / 100f)
         })
+        ioRow.addView(makeLatencySliderRow("LAT", 55, 160) { ms ->
+            if (engineReady) NativeEngine.setGlobalFloat(4, ms.toFloat())
+        })
         header.addView(ioRow)
         root.addView(header)
 
@@ -888,6 +894,49 @@ class MainActivity : AppCompatActivity() {
         row.addView(sb)
         row.addView(valTv)
         row.addView(meter)
+        return row
+    }
+
+    private fun makeLatencySliderRow(label: String, initialMs: Int, maxMs: Int, onChange: (Int) -> Unit): View {
+        val row = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            layoutParams = LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT
+            ).apply { topMargin = dp(4) }
+        }
+        val lbl = TextView(this).apply {
+            text = label
+            setTextColor(bossAmber)
+            textSize = 10f
+            typeface = Typeface.MONOSPACE
+            layoutParams = LinearLayout.LayoutParams(dp(38), LinearLayout.LayoutParams.WRAP_CONTENT)
+        }
+        val valTv = TextView(this).apply {
+            text = "${initialMs}ms"
+            setTextColor(silk)
+            textSize = 10f
+            typeface = Typeface.MONOSPACE
+            layoutParams = LinearLayout.LayoutParams(dp(44), LinearLayout.LayoutParams.WRAP_CONTENT)
+            gravity = Gravity.END
+        }
+        val sb = SeekBar(this).apply {
+            max = maxMs
+            progress = initialMs
+            layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
+            setOnSeekBarChangeListener(object : SeekBar.OnSeekBarChangeListener {
+                override fun onProgressChanged(s: SeekBar?, p: Int, fromUser: Boolean) {
+                    valTv.text = "${p}ms"
+                    if (fromUser) onChange(p)
+                }
+                override fun onStartTrackingTouch(s: SeekBar?) {}
+                override fun onStopTrackingTouch(s: SeekBar?) {}
+            })
+        }
+        row.addView(lbl)
+        row.addView(sb)
+        row.addView(valTv)
         return row
     }
 

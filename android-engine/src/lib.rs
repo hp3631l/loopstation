@@ -440,6 +440,7 @@ pub extern "system" fn Java_com_hp3631l_loopstation_NativeEngine_setGlobalFloat(
         1 => push_cmd(EngineCommand::SetInputGain(val.clamp(0.0, 2.5))),
         2 => push_cmd(EngineCommand::SetMasterVolume(val.clamp(0.0, 1.5))),
         3 => push_cmd(EngineCommand::SetMetronomeVolume(val.clamp(0.0, 1.5))),
+        4 => push_cmd(EngineCommand::SetOverdubLatencyMs(val.clamp(0.0, 200.0))),
         _ => {}
     }
 }
@@ -604,5 +605,31 @@ mod tests {
             play_peak = play_peak.max(process_i16_block(&mut st, &silent, &mut out_buf, 512));
         }
         assert!(play_peak > 0.2, "Loop playback was silent: peak={play_peak}");
+    }
+
+    #[test]
+    fn overdub_latency_compensation_shifts_write_earlier() {
+        let mut t = engine::track::LoopTrack::new(48000.0);
+        t.start_recording();
+        for _ in 0..10000 {
+            t.process_frame(0.0, 0.0);
+        }
+        t.finish_recording(Some(10000));
+        t.overdub_latency_frames = 2400; // 50 ms at 48 kHz
+        t.begin_overdub();
+
+        // Advance playhead to 3000 and inject an impulse on frame 3000
+        for i in 0..3005 {
+            let s = if i == 3000 { 0.8 } else { 0.0 };
+            t.process_frame(s, s);
+        }
+        let samples = t.active_samples();
+        // Should be written at 3000 - 2400 = 600, NOT 3000
+        assert!(
+            samples[600 * 2] > 0.75 && samples[3000 * 2].abs() < 0.01,
+            "Latency compensation misplaced impulse: at_600={}, at_3000={}",
+            samples[600 * 2],
+            samples[3000 * 2]
+        );
     }
 }
