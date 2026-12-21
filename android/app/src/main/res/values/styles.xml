@@ -1,0 +1,8 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <style name="Theme.Loopstation" parent="Theme.AppCompat.NoActionBar">
+        <item name="android:windowBackground">#16181C</item>
+        <item name="android:statusBarColor">#090A0C</item>
+        <item name="android:navigationBarColor">#090A0C</item>
+    </style>
+</resources>
