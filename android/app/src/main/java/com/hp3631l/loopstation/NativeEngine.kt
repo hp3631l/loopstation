@@ -2,6 +2,7 @@ package com.hp3631l.loopstation
 
 object NativeEngine {
     init {
+        System.loadLibrary("c++_shared")
         System.loadLibrary("loopstation_engine")
     }
 
