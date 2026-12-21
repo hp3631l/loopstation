@@ -56,7 +56,11 @@ class MainActivity : AppCompatActivity() {
     @Volatile private var outPeakLive = 0f
     @Volatile private var outWrites = 0L
     @Volatile private var inReads = 0L
+    @Volatile private var micUnderruns = 0L
+    @Volatile private var micOverruns = 0L
+    @Volatile private var lastMicSample: Short = 0
     @Volatile private var activeSampleRate = 48000
+    @Volatile private var activeBurstFrames = 192
     private var outputThread: Thread? = null
     private var inputThread: Thread? = null
     private var activeAudioTrack: AudioTrack? = null
@@ -195,8 +199,25 @@ class MainActivity : AppCompatActivity() {
         }
     }
 
-    private fun openAudioTrack(): Pair<AudioTrack, Int>? {
-        val rates = intArrayOf(48000, 44100)
+    private fun queryNativeAudioParams(): Pair<Int, Int> {
+        val am = audioManager
+        val sr = try {
+            am?.getProperty(AudioManager.PROPERTY_OUTPUT_SAMPLE_RATE)?.toIntOrNull()
+        } catch (_: Throwable) {
+            null
+        } ?: 48000
+        val burst = try {
+            am?.getProperty(AudioManager.PROPERTY_OUTPUT_FRAMES_PER_BUFFER)?.toIntOrNull()
+        } catch (_: Throwable) {
+            null
+        } ?: 192
+        val safeRate = if (sr in 44100..48000) sr else 48000
+        val safeBurst = burst.coerceIn(64, 512)
+        return Pair(safeRate, safeBurst)
+    }
+
+    private fun openAudioTrack(preferredRate: Int, burstFrames: Int): Triple<AudioTrack, Int, String>? {
+        val rates = if (preferredRate == 44100) intArrayOf(44100, 48000) else intArrayOf(48000, 44100)
         for (rate in rates) {
             val minBytes = AudioTrack.getMinBufferSize(
                 rate,
@@ -204,34 +225,41 @@ class MainActivity : AppCompatActivity() {
                 AudioFormat.ENCODING_PCM_16BIT
             )
             if (minBytes <= 0) continue
-            val bufBytes = maxOf(minBytes, 512 * 2 * 2 * 2) // at least ~1024 stereo frames
+            // Request a tight 2-burst buffer first to hit the FAST|RAW mixer (instead of 101ms normal mixer!)
+            val fastBufBytes = burstFrames * 2 * 2 * 2 // 2 bursts * stereo * 16-bit
+            val safeBufBytes = maxOf(minBytes, burstFrames * 2 * 2 * 4)
+            val candidates = listOf(
+                Pair(fastBufBytes, "F"),
+                Pair(safeBufBytes, "N")
+            )
 
-            // Try modern AudioTrack.Builder (low-latency USAGE_MEDIA / CONTENT_TYPE_MUSIC)
-            try {
-                val attrs = AudioAttributes.Builder()
-                    .setUsage(AudioAttributes.USAGE_MEDIA)
-                    .setContentType(AudioAttributes.CONTENT_TYPE_MUSIC)
-                    .build()
-                val fmt = AudioFormat.Builder()
-                    .setEncoding(AudioFormat.ENCODING_PCM_16BIT)
-                    .setSampleRate(rate)
-                    .setChannelMask(AudioFormat.CHANNEL_OUT_STEREO)
-                    .build()
-                val builder = AudioTrack.Builder()
-                    .setAudioAttributes(attrs)
-                    .setAudioFormat(fmt)
-                    .setBufferSizeInBytes(bufBytes)
-                    .setTransferMode(AudioTrack.MODE_STREAM)
-                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
-                    builder.setPerformanceMode(AudioTrack.PERFORMANCE_MODE_LOW_LATENCY)
+            for ((bufBytes, tag) in candidates) {
+                try {
+                    val attrs = AudioAttributes.Builder()
+                        .setUsage(AudioAttributes.USAGE_MEDIA)
+                        .setContentType(AudioAttributes.CONTENT_TYPE_MUSIC)
+                        .build()
+                    val fmt = AudioFormat.Builder()
+                        .setEncoding(AudioFormat.ENCODING_PCM_16BIT)
+                        .setSampleRate(rate)
+                        .setChannelMask(AudioFormat.CHANNEL_OUT_STEREO)
+                        .build()
+                    val builder = AudioTrack.Builder()
+                        .setAudioAttributes(attrs)
+                        .setAudioFormat(fmt)
+                        .setBufferSizeInBytes(bufBytes)
+                        .setTransferMode(AudioTrack.MODE_STREAM)
+                    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                        builder.setPerformanceMode(AudioTrack.PERFORMANCE_MODE_LOW_LATENCY)
+                    }
+                    val track = builder.build()
+                    if (track.state == AudioTrack.STATE_INITIALIZED) {
+                        track.setVolume(1.0f)
+                        return Triple(track, rate, tag)
+                    }
+                    track.release()
+                } catch (_: Throwable) {
                 }
-                val track = builder.build()
-                if (track.state == AudioTrack.STATE_INITIALIZED) {
-                    track.setVolume(1.0f)
-                    return Pair(track, rate)
-                }
-                track.release()
-            } catch (_: Throwable) {
             }
 
             // Classic fallback constructor (works on every Android version/ROM)
@@ -242,12 +270,12 @@ class MainActivity : AppCompatActivity() {
                     rate,
                     AudioFormat.CHANNEL_OUT_STEREO,
                     AudioFormat.ENCODING_PCM_16BIT,
-                    bufBytes,
+                    safeBufBytes,
                     AudioTrack.MODE_STREAM
                 )
                 if (track.state == AudioTrack.STATE_INITIALIZED) {
                     track.setVolume(1.0f)
-                    return Pair(track, rate)
+                    return Triple(track, rate, "C")
                 }
                 track.release()
             } catch (_: Throwable) {
@@ -261,15 +289,23 @@ class MainActivity : AppCompatActivity() {
         requestAudioFocusSafely()
         audioRunning = true
         outStatusText = "STARTING"
+        val (prefRate, burstFrames) = queryNativeAudioParams()
+        activeSampleRate = prefRate
+        activeBurstFrames = burstFrames
+        micWriteIdx.set(0)
+        micReadIdx.set(0)
+        micUnderruns = 0L
+        micOverruns = 0L
+        lastMicSample = 0
 
         val t = Thread({
             Process.setThreadPriority(Process.THREAD_PRIORITY_URGENT_AUDIO)
-            val pair = openAudioTrack()
-            if (pair == null) {
+            val triple = openAudioTrack(prefRate, burstFrames)
+            if (triple == null) {
                 outStatusText = "AT INIT FAIL"
                 return@Thread
             }
-            val (track, rate) = pair
+            val (track, rate, modeTag) = triple
             activeAudioTrack = track
             activeSampleRate = rate
 
@@ -290,14 +326,18 @@ class MainActivity : AppCompatActivity() {
                 return@Thread
             }
 
-            val blockFrames = 256
+            val blockFrames = burstFrames
             val inBlock = ShortArray(blockFrames)
             val outBlock = ShortArray(blockFrames * 2)
+            // Keep enough headroom for normal 20ms (960-frame) non-FAST input bursts without chopping,
+            // while still trimming runaway drift (> ~128ms).
+            val maxBufferedFrames = maxOf(blockFrames * 16, 4096)
+            val trimTargetFrames = maxOf(blockFrames * 6, 1536)
             outWrites = 0L
 
             try {
                 track.play()
-                outStatusText = "AT ${rate / 1000}k"
+                outStatusText = "AT${modeTag} ${rate / 1000}k/${blockFrames}"
             } catch (e: Throwable) {
                 outStatusText = "PLAY ERR: ${e.message}"
                 track.release()
@@ -306,24 +346,36 @@ class MainActivity : AppCompatActivity() {
             }
 
             while (audioRunning) {
-                // Pull up to blockFrames from mic ring buffer; trim excess to keep latency low
                 val w = micWriteIdx.get()
                 var r = micReadIdx.get()
                 var avail = w - r
-                if (avail > blockFrames * 4) {
-                    r = w - blockFrames * 2
+                if (avail > maxBufferedFrames) {
+                    r = w - trimTargetFrames
                     micReadIdx.set(r)
                     avail = w - r
+                    micOverruns++
                 }
                 val toRead = minOf(maxOf(avail, 0), blockFrames)
                 for (i in 0 until toRead) {
-                    inBlock[i] = micRing[(r + i) and micRingMask]
+                    val s = micRing[(r + i) and micRingMask]
+                    inBlock[i] = s
+                    lastMicSample = s
                 }
                 if (toRead > 0) {
                     micReadIdx.set(r + toRead)
                 }
+                // Smoothly decay the last sample instead of splicing hard zeroes when input lags a burst
+                if (toRead < blockFrames) {
+                    if (avail <= 0 && inReads > 0) micUnderruns++
+                    var hold = lastMicSample.toFloat()
+                    for (i in toRead until blockFrames) {
+                        hold *= 0.94f
+                        inBlock[i] = hold.toInt().toShort()
+                    }
+                    lastMicSample = hold.toInt().toShort()
+                }
 
-                val pk = NativeEngine.processBlock(inBlock, toRead, outBlock, blockFrames)
+                val pk = NativeEngine.processBlock(inBlock, blockFrames, outBlock, blockFrames)
                 if (pk > outPeakLive * 0.85f) {
                     outPeakLive = pk
                 } else {
@@ -363,33 +415,47 @@ class MainActivity : AppCompatActivity() {
         val t = Thread({
             Process.setThreadPriority(Process.THREAD_PRIORITY_URGENT_AUDIO)
             val preferred = activeSampleRate
+            val burst = activeBurstFrames
             val rates = if (preferred == 44100) intArrayOf(44100, 48000) else intArrayOf(48000, 44100)
+            // Prefer UNPROCESSED (raw low-latency, no AGC/NS/AEC), then VOICE_RECOGNITION, then MIC
+            val sources = listOf(
+                Pair(MediaRecorder.AudioSource.UNPROCESSED, "RAW"),
+                Pair(MediaRecorder.AudioSource.VOICE_RECOGNITION, "VR"),
+                Pair(MediaRecorder.AudioSource.MIC, "MIC"),
+            )
             var rec: AudioRecord? = null
             var chosenRate = preferred
+            var chosenTag = "MIC"
 
-            for (rate in rates) {
-                val minBytes = AudioRecord.getMinBufferSize(
-                    rate,
-                    AudioFormat.CHANNEL_IN_MONO,
-                    AudioFormat.ENCODING_PCM_16BIT
-                )
-                if (minBytes <= 0) continue
-                val bufBytes = maxOf(minBytes, 512 * 2 * 2)
-                try {
-                    val candidate = AudioRecord(
-                        MediaRecorder.AudioSource.MIC,
+            outer@ for ((src, srcTag) in sources) {
+                for (rate in rates) {
+                    val minBytes = AudioRecord.getMinBufferSize(
                         rate,
                         AudioFormat.CHANNEL_IN_MONO,
-                        AudioFormat.ENCODING_PCM_16BIT,
-                        bufBytes
+                        AudioFormat.ENCODING_PCM_16BIT
                     )
-                    if (candidate.state == AudioRecord.STATE_INITIALIZED) {
-                        rec = candidate
-                        chosenRate = rate
-                        break
+                    if (minBytes <= 0) continue
+                    val fastBufBytes = maxOf(burst * 2 * 2, 192 * 2 * 2) // 2 bursts mono 16-bit
+                    val candidates = listOf(fastBufBytes, minBytes)
+                    for (bufBytes in candidates) {
+                        try {
+                            val candidate = AudioRecord(
+                                src,
+                                rate,
+                                AudioFormat.CHANNEL_IN_MONO,
+                                AudioFormat.ENCODING_PCM_16BIT,
+                                bufBytes
+                            )
+                            if (candidate.state == AudioRecord.STATE_INITIALIZED) {
+                                rec = candidate
+                                chosenRate = rate
+                                chosenTag = srcTag
+                                break@outer
+                            }
+                            candidate.release()
+                        } catch (_: Throwable) {
+                        }
                     }
-                    candidate.release()
-                } catch (_: Throwable) {
                 }
             }
 
@@ -402,7 +468,7 @@ class MainActivity : AppCompatActivity() {
 
             try {
                 rec.startRecording()
-                inStatusText = "AR ${chosenRate / 1000}k"
+                inStatusText = "AR${chosenTag} ${chosenRate / 1000}k"
             } catch (e: Throwable) {
                 inStatusText = "REC ERR: ${e.message}"
                 rec.release()
@@ -410,7 +476,7 @@ class MainActivity : AppCompatActivity() {
                 return@Thread
             }
 
-            val buf = ShortArray(256)
+            val buf = ShortArray(burst)
             while (audioRunning) {
                 val n = rec.read(buf, 0, buf.size)
                 if (n < 0) {
@@ -466,7 +532,7 @@ class MainActivity : AppCompatActivity() {
         val vol = audioManager?.getStreamVolume(AudioManager.STREAM_MUSIC) ?: -1
         val maxVol = audioManager?.getStreamMaxVolume(AudioManager.STREAM_MUSIC) ?: 1
         val volTag = if (vol == 0) " [MUTED!]" else " v$vol/$maxVol"
-        return "OUT:$outStatusText #$outWrites pk=${String.format("%.2f", outPeakLive)}$volTag | IN:$inStatusText #$inReads"
+        return "OUT:$outStatusText #$outWrites pk=${String.format("%.2f", outPeakLive)}$volTag | IN:$inStatusText #$inReads u$micUnderruns/o$micOverruns"
     }
 
     override fun onResume() {
