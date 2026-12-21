@@ -124,10 +124,14 @@ class MainActivity : AppCompatActivity() {
     private fun startEngine() {
         if (engineReady) return
         try {
-            NativeEngine.init()
-            engineReady = true
+            val ok = NativeEngine.init(applicationContext)
             val err = NativeEngine.getLastError()
-            statusText.text = if (err.isBlank()) "RC-505mkII · READY" else "AUDIO: $err"
+            if (ok) {
+                engineReady = true
+                statusText.text = if (err.isBlank()) "RC-505mkII · READY" else "AUDIO: $err"
+            } else {
+                statusText.text = if (err.isBlank()) "ENGINE INIT FAILED" else "ENGINE ERR: $err"
+            }
         } catch (t: Throwable) {
             statusText.text = "ENGINE ERR: ${t.message}"
         }

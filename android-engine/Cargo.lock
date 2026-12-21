@@ -367,6 +367,7 @@ version = "0.1.4"
 dependencies = [
  "cpal",
  "jni",
+ "ndk-context",
  "rtrb",
 ]
 

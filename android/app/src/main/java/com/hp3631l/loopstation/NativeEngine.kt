@@ -1,12 +1,14 @@
 package com.hp3631l.loopstation
 
+import android.content.Context
+
 object NativeEngine {
     init {
         System.loadLibrary("c++_shared")
         System.loadLibrary("loopstation_engine")
     }
 
-    external fun init(): Boolean
+    external fun init(context: Context): Boolean
     external fun trackAction(idx: Int, action: Int)
     external fun setTrackVolume(idx: Int, vol: Float)
     external fun setTrackFlag(idx: Int, flag: Int, enabled: Boolean)

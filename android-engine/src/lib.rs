@@ -5,9 +5,10 @@ use engine::audio::AudioSystem;
 use engine::dsp::FxSettings;
 use engine::track::TrackState;
 use engine::{EngineCommand, PlayMode, TrackCmd};
-use jni::objects::{JClass, JFloatArray};
+use jni::objects::{GlobalRef, JClass, JFloatArray, JObject};
 use jni::sys::{jboolean, jfloat, jint, jstring};
 use jni::JNIEnv;
+use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::sync::{Mutex, OnceLock};
 
 struct AppState {
@@ -26,6 +27,8 @@ struct StateCell(AppState);
 unsafe impl Send for StateCell {}
 
 static STATE: OnceLock<Mutex<StateCell>> = OnceLock::new();
+static LAST_INIT_ERROR: OnceLock<Mutex<String>> = OnceLock::new();
+static ANDROID_CTX_REF: OnceLock<GlobalRef> = OnceLock::new();
 
 fn with_state<F, R>(f: F) -> Option<R>
 where
@@ -48,15 +51,52 @@ fn state_code(s: TrackState) -> i32 {
     }
 }
 
+fn set_init_error(msg: String) {
+    let lock = LAST_INIT_ERROR.get_or_init(|| Mutex::new(String::new()));
+    if let Ok(mut g) = lock.lock() {
+        *g = msg;
+    }
+}
+
 #[no_mangle]
 pub extern "system" fn Java_com_hp3631l_loopstation_NativeEngine_init(
-    _env: JNIEnv,
+    env: JNIEnv,
     _class: JClass,
+    context: JObject,
 ) -> jboolean {
-    let _ = STATE.get_or_init(|| {
+    if STATE.get().is_some() {
+        return 1;
+    }
+
+    // Initialize ndk_context so cpal/Oboe can query Android AudioManager without panicking!
+    #[cfg(target_os = "android")]
+    if ANDROID_CTX_REF.get().is_none() {
+        match (env.get_java_vm(), env.new_global_ref(context)) {
+            (Ok(vm), Ok(global_ctx)) => {
+                let ctx_ptr = global_ctx.as_obj().as_raw().cast();
+                let vm_ptr = vm.get_java_vm_pointer().cast();
+                let _ = ANDROID_CTX_REF.set(global_ctx);
+                unsafe {
+                    ndk_context::initialize_android_context(vm_ptr, ctx_ptr);
+                }
+            }
+            (Err(e), _) => {
+                set_init_error(format!("get_java_vm failed: {e}"));
+                return 0;
+            }
+            (_, Err(e)) => {
+                set_init_error(format!("new_global_ref failed: {e}"));
+                return 0;
+            }
+        }
+    }
+    #[cfg(not(target_os = "android"))]
+    let _ = (&env, &context);
+
+    let res = catch_unwind(AssertUnwindSafe(|| {
         let mut audio = AudioSystem::new();
-        audio.set_buffer_size(256);
-        Mutex::new(StateCell(AppState {
+        audio.set_buffer_size(512);
+        let _ = STATE.set(Mutex::new(StateCell(AppState {
             audio,
             input_fx: FxSettings::default(),
             last_bpm: 120.0,
@@ -65,9 +105,23 @@ pub extern "system" fn Java_com_hp3631l_loopstation_NativeEngine_init(
             last_out_peak: 0.0,
             last_track_count: 5,
             last_tracks: vec![(0, 0.0, 0.0, 0, 0, 0.0, false, false, true); 5],
-        }))
-    });
-    1
+        })));
+    }));
+
+    match res {
+        Ok(()) => 1,
+        Err(payload) => {
+            let msg = if let Some(s) = payload.downcast_ref::<&str>() {
+                (*s).to_string()
+            } else if let Some(s) = payload.downcast_ref::<String>() {
+                s.clone()
+            } else {
+                "Unknown native panic during AudioSystem::new()".to_string()
+            };
+            set_init_error(msg);
+            0
+        }
+    }
 }
 
 #[no_mangle]
@@ -274,7 +328,15 @@ pub extern "system" fn Java_com_hp3631l_loopstation_NativeEngine_getLastError(
     env: JNIEnv,
     _class: JClass,
 ) -> jstring {
-    let msg = with_state(|st| st.audio.last_error.clone().unwrap_or_default()).unwrap_or_default();
+    let init_err = LAST_INIT_ERROR
+        .get()
+        .and_then(|m| m.lock().ok().map(|g| g.clone()))
+        .unwrap_or_default();
+    let msg = if !init_err.is_empty() {
+        init_err
+    } else {
+        with_state(|st| st.audio.last_error.clone().unwrap_or_default()).unwrap_or_default()
+    };
     env.new_string(msg)
         .map(|s| s.into_raw())
         .unwrap_or(std::ptr::null_mut())

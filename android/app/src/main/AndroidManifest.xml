@@ -6,6 +6,7 @@
 
     <application
         android:allowBackup="true"
+        android:extractNativeLibs="true"
         android:label="Loopstation"
         android:supportsRtl="true"
         android:theme="@style/Theme.Loopstation">
