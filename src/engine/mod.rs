@@ -1,3 +1,4 @@
+#[cfg(not(feature = "no-cpal"))]
 pub mod audio;
 pub mod dsp;
 pub mod track;

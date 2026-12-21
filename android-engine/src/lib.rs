@@ -1,42 +1,75 @@
 #[path = "../../src/engine/mod.rs"]
 pub mod engine;
 
-use engine::audio::AudioSystem;
 use engine::dsp::FxSettings;
 use engine::track::TrackState;
-use engine::{EngineCommand, PlayMode, TrackCmd};
-use jni::objects::{GlobalRef, JClass, JFloatArray, JObject};
+use engine::{EngineCommand, LooperEngine, PlayMode, TrackCmd};
+use jni::objects::{JClass, JFloatArray, JShortArray};
 use jni::sys::{jboolean, jfloat, jint, jstring};
 use jni::JNIEnv;
 use std::panic::{catch_unwind, AssertUnwindSafe};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Mutex, OnceLock};
 
-struct AppState {
-    audio: AudioSystem,
-    input_fx: FxSettings,
-    last_bpm: f32,
-    last_beat: usize,
-    last_in_peak: f32,
-    last_out_peak: f32,
-    last_track_count: usize,
-    last_tracks: Vec<(i32, f32, f32, i32, i32, f32, bool, bool, bool)>,
+struct TelemetrySnapshot {
+    bpm: f32,
+    beat: usize,
+    in_peak: f32,
+    out_peak: f32,
+    tracks: Vec<(i32, f32, f32, i32, i32, f32, bool, bool, bool)>,
 }
 
-struct StateCell(AppState);
-// Safety: All access is serialized through the Mutex in STATE.
-unsafe impl Send for StateCell {}
+impl Default for TelemetrySnapshot {
+    fn default() -> Self {
+        Self {
+            bpm: 120.0,
+            beat: 0,
+            in_peak: 0.0,
+            out_peak: 0.0,
+            tracks: vec![(0, 0.0, 0.0, 0, 0, 0.0, false, false, true); 5],
+        }
+    }
+}
 
-static STATE: OnceLock<Mutex<StateCell>> = OnceLock::new();
-static LAST_INIT_ERROR: OnceLock<Mutex<String>> = OnceLock::new();
-static ANDROID_CTX_REF: OnceLock<GlobalRef> = OnceLock::new();
+struct AudioEngineState {
+    engine: LooperEngine,
+    stereo_in: Vec<f32>,
+    stereo_out: Vec<f32>,
+    in_i16_scratch: Vec<i16>,
+    out_i16_scratch: Vec<i16>,
+    tel_counter: usize,
+}
 
-fn with_state<F, R>(f: F) -> Option<R>
-where
-    F: FnOnce(&mut AppState) -> R,
-{
-    let lock = STATE.get()?;
-    let mut guard = lock.lock().ok()?;
-    Some(f(&mut guard.0))
+static ENGINE: OnceLock<Mutex<AudioEngineState>> = OnceLock::new();
+static CMD_QUEUE: OnceLock<Mutex<Vec<EngineCommand>>> = OnceLock::new();
+static INPUT_FX: OnceLock<Mutex<FxSettings>> = OnceLock::new();
+static TELEMETRY: OnceLock<Mutex<TelemetrySnapshot>> = OnceLock::new();
+static LAST_ERROR: OnceLock<Mutex<String>> = OnceLock::new();
+static BLOCKS_PROCESSED: AtomicU64 = AtomicU64::new(0);
+
+fn cmd_queue() -> &'static Mutex<Vec<EngineCommand>> {
+    CMD_QUEUE.get_or_init(|| Mutex::new(Vec::with_capacity(64)))
+}
+
+fn input_fx_state() -> &'static Mutex<FxSettings> {
+    INPUT_FX.get_or_init(|| Mutex::new(FxSettings::default()))
+}
+
+fn telemetry_state() -> &'static Mutex<TelemetrySnapshot> {
+    TELEMETRY.get_or_init(|| Mutex::new(TelemetrySnapshot::default()))
+}
+
+fn set_last_error(msg: String) {
+    let lock = LAST_ERROR.get_or_init(|| Mutex::new(String::new()));
+    if let Ok(mut g) = lock.lock() {
+        *g = msg;
+    }
+}
+
+fn push_cmd(cmd: EngineCommand) {
+    if let Ok(mut q) = cmd_queue().lock() {
+        q.push(cmd);
+    }
 }
 
 fn state_code(s: TrackState) -> i32 {
@@ -51,76 +84,256 @@ fn state_code(s: TrackState) -> i32 {
     }
 }
 
-fn set_init_error(msg: String) {
-    let lock = LAST_INIT_ERROR.get_or_init(|| Mutex::new(String::new()));
-    if let Ok(mut g) = lock.lock() {
-        *g = msg;
+fn ensure_engine_initialized(sample_rate: f32) -> &'static Mutex<AudioEngineState> {
+    ENGINE.get_or_init(|| {
+        let sr = sample_rate.max(8000.0);
+        Mutex::new(AudioEngineState {
+            engine: LooperEngine::new(sr),
+            stereo_in: vec![0.0; 2048 * 2],
+            stereo_out: vec![0.0; 2048 * 2],
+            in_i16_scratch: vec![0; 2048],
+            out_i16_scratch: vec![0; 2048 * 2],
+            tel_counter: 0,
+        })
+    })
+}
+
+/// Pure DSP step shared by JNI and unit tests.
+/// Converts mono `i16` mic samples to stereo `f32`, drains pending commands,
+/// runs `LooperEngine::process_block`, writes interleaved stereo `i16` output,
+/// and returns the block peak amplitude (`0.0..=1.0`).
+#[cfg(test)]
+pub(crate) fn process_i16_block(
+    state: &mut AudioEngineState,
+    in_mono: &[i16],
+    out_stereo: &mut [i16],
+    frames: usize,
+) -> f32 {
+    if frames == 0 {
+        return 0.0;
     }
+    let needed = frames * 2;
+    if state.stereo_in.len() < needed {
+        state.stereo_in.resize(needed, 0.0);
+    }
+    if state.stereo_out.len() < needed {
+        state.stereo_out.resize(needed, 0.0);
+    }
+
+    let in_len = in_mono.len();
+    for f in 0..frames {
+        let s = if f < in_len {
+            in_mono[f] as f32 / 32768.0
+        } else {
+            0.0
+        };
+        state.stereo_in[f * 2] = s;
+        state.stereo_in[f * 2 + 1] = s;
+    }
+
+    if let Ok(mut q) = cmd_queue().try_lock() {
+        for cmd in q.drain(..) {
+            state.engine.handle_command(cmd);
+        }
+    }
+
+    state
+        .engine
+        .process_block(&state.stereo_in[..needed], &mut state.stereo_out[..needed]);
+
+    let mut peak = 0.0_f32;
+    let out_samples = needed.min(out_stereo.len());
+    for i in 0..out_samples {
+        let v = state.stereo_out[i].clamp(-1.0, 1.0);
+        peak = peak.max(v.abs());
+        out_stereo[i] = (v * 32767.0).round() as i16;
+    }
+
+    state.tel_counter += frames;
+    if state.tel_counter >= 1024 {
+        state.tel_counter = 0;
+        let tel = state.engine.telemetry();
+        if let Ok(mut snap) = telemetry_state().try_lock() {
+            snap.bpm = tel.bpm;
+            snap.beat = tel.current_beat;
+            snap.in_peak = tel.input_peak_l.max(tel.input_peak_r);
+            snap.out_peak = tel.master_peak_l.max(tel.master_peak_r);
+            snap.tracks.clear();
+            for t in &tel.tracks {
+                snap.tracks.push((
+                    state_code(t.state),
+                    t.playhead_norm,
+                    t.loop_seconds,
+                    t.undo_depth as i32,
+                    t.redo_depth as i32,
+                    t.peak_l.max(t.peak_r),
+                    t.reverse,
+                    t.one_shot,
+                    t.loop_sync,
+                ));
+            }
+        }
+    }
+
+    BLOCKS_PROCESSED.fetch_add(1, Ordering::Relaxed);
+    peak
 }
 
 #[no_mangle]
 pub extern "system" fn Java_com_hp3631l_loopstation_NativeEngine_init(
-    env: JNIEnv,
+    _env: JNIEnv,
     _class: JClass,
-    context: JObject,
+    sample_rate: jfloat,
 ) -> jboolean {
-    if STATE.get().is_some() {
-        return 1;
-    }
-
-    // Initialize ndk_context so cpal/Oboe can query Android AudioManager without panicking!
-    #[cfg(target_os = "android")]
-    if ANDROID_CTX_REF.get().is_none() {
-        match (env.get_java_vm(), env.new_global_ref(context)) {
-            (Ok(vm), Ok(global_ctx)) => {
-                let ctx_ptr = global_ctx.as_obj().as_raw().cast();
-                let vm_ptr = vm.get_java_vm_pointer().cast();
-                let _ = ANDROID_CTX_REF.set(global_ctx);
-                unsafe {
-                    ndk_context::initialize_android_context(vm_ptr, ctx_ptr);
-                }
-            }
-            (Err(e), _) => {
-                set_init_error(format!("get_java_vm failed: {e}"));
-                return 0;
-            }
-            (_, Err(e)) => {
-                set_init_error(format!("new_global_ref failed: {e}"));
-                return 0;
-            }
-        }
-    }
-    #[cfg(not(target_os = "android"))]
-    let _ = (&env, &context);
-
     let res = catch_unwind(AssertUnwindSafe(|| {
-        let audio = AudioSystem::new();
-        let _ = STATE.set(Mutex::new(StateCell(AppState {
-            audio,
-            input_fx: FxSettings::default(),
-            last_bpm: 120.0,
-            last_beat: 0,
-            last_in_peak: 0.0,
-            last_out_peak: 0.0,
-            last_track_count: 5,
-            last_tracks: vec![(0, 0.0, 0.0, 0, 0, 0.0, false, false, true); 5],
-        })));
+        let eng = ensure_engine_initialized(sample_rate);
+        if let Ok(mut st) = eng.lock() {
+            st.engine.set_sample_rate(sample_rate.max(8000.0));
+        }
     }));
-
     match res {
         Ok(()) => 1,
         Err(payload) => {
-            let msg = if let Some(s) = payload.downcast_ref::<&str>() {
-                (*s).to_string()
-            } else if let Some(s) = payload.downcast_ref::<String>() {
-                s.clone()
-            } else {
-                "Unknown native panic during AudioSystem::new()".to_string()
-            };
-            set_init_error(msg);
+            let msg = payload
+                .downcast_ref::<&str>()
+                .map(|s| (*s).to_string())
+                .or_else(|| payload.downcast_ref::<String>().cloned())
+                .unwrap_or_else(|| "Unknown panic during engine init".to_string());
+            set_last_error(msg);
             0
         }
     }
+}
+
+#[no_mangle]
+pub extern "system" fn Java_com_hp3631l_loopstation_NativeEngine_setSampleRate(
+    _env: JNIEnv,
+    _class: JClass,
+    sample_rate: jfloat,
+) {
+    let sr = sample_rate.max(8000.0);
+    if let Some(eng) = ENGINE.get() {
+        if let Ok(mut st) = eng.lock() {
+            st.engine.set_sample_rate(sr);
+        }
+    }
+}
+
+#[no_mangle]
+pub extern "system" fn Java_com_hp3631l_loopstation_NativeEngine_processBlock(
+    env: JNIEnv,
+    _class: JClass,
+    in_mono: JShortArray,
+    in_frames: jint,
+    out_stereo: JShortArray,
+    frames: jint,
+) -> jfloat {
+    if frames <= 0 {
+        return 0.0;
+    }
+    let Some(eng) = ENGINE.get() else {
+        return 0.0;
+    };
+    let n_frames = frames as usize;
+    let n_in = in_frames.max(0) as usize;
+    let n_out = n_frames * 2;
+
+    let res = catch_unwind(AssertUnwindSafe(|| {
+        let Ok(mut st) = eng.lock() else {
+            return 0.0;
+        };
+        if st.in_i16_scratch.len() < n_in {
+            st.in_i16_scratch.resize(n_in, 0);
+        }
+        if st.out_i16_scratch.len() < n_out {
+            st.out_i16_scratch.resize(n_out, 0);
+        }
+
+        if n_in > 0 {
+            let arr_len = env.get_array_length(&in_mono).unwrap_or(0) as usize;
+            let copy_in = n_in.min(arr_len);
+            if copy_in > 0 {
+                let _ = env.get_short_array_region(&in_mono, 0, &mut st.in_i16_scratch[..copy_in]);
+            }
+            if copy_in < n_in {
+                st.in_i16_scratch[copy_in..n_in].fill(0);
+            }
+        }
+
+        let AudioEngineState {
+            ref mut engine,
+            ref mut stereo_in,
+            ref mut stereo_out,
+            ref in_i16_scratch,
+            ref mut out_i16_scratch,
+            ref mut tel_counter,
+        } = *st;
+
+        let needed = n_frames * 2;
+        if stereo_in.len() < needed {
+            stereo_in.resize(needed, 0.0);
+        }
+        if stereo_out.len() < needed {
+            stereo_out.resize(needed, 0.0);
+        }
+        for f in 0..n_frames {
+            let s = if f < n_in {
+                in_i16_scratch[f] as f32 / 32768.0
+            } else {
+                0.0
+            };
+            stereo_in[f * 2] = s;
+            stereo_in[f * 2 + 1] = s;
+        }
+        if let Ok(mut q) = cmd_queue().try_lock() {
+            for cmd in q.drain(..) {
+                engine.handle_command(cmd);
+            }
+        }
+        engine.process_block(&stereo_in[..needed], &mut stereo_out[..needed]);
+        let mut peak = 0.0_f32;
+        for i in 0..needed {
+            let v = stereo_out[i].clamp(-1.0, 1.0);
+            peak = peak.max(v.abs());
+            out_i16_scratch[i] = (v * 32767.0).round() as i16;
+        }
+
+        *tel_counter += n_frames;
+        if *tel_counter >= 1024 {
+            *tel_counter = 0;
+            let tel = engine.telemetry();
+            if let Ok(mut snap) = telemetry_state().try_lock() {
+                snap.bpm = tel.bpm;
+                snap.beat = tel.current_beat;
+                snap.in_peak = tel.input_peak_l.max(tel.input_peak_r);
+                snap.out_peak = tel.master_peak_l.max(tel.master_peak_r);
+                snap.tracks.clear();
+                for t in &tel.tracks {
+                    snap.tracks.push((
+                        state_code(t.state),
+                        t.playhead_norm,
+                        t.loop_seconds,
+                        t.undo_depth as i32,
+                        t.redo_depth as i32,
+                        t.peak_l.max(t.peak_r),
+                        t.reverse,
+                        t.one_shot,
+                        t.loop_sync,
+                    ));
+                }
+            }
+        }
+
+        let out_arr_len = env.get_array_length(&out_stereo).unwrap_or(0) as usize;
+        let copy_out = n_out.min(out_arr_len);
+        if copy_out > 0 {
+            let _ = env.set_short_array_region(&out_stereo, 0, &out_i16_scratch[..copy_out]);
+        }
+        BLOCKS_PROCESSED.fetch_add(1, Ordering::Relaxed);
+        peak
+    }));
+
+    res.unwrap_or(0.0)
 }
 
 #[no_mangle]
@@ -139,10 +352,7 @@ pub extern "system" fn Java_com_hp3631l_loopstation_NativeEngine_trackAction(
         5 => TrackCmd::Clear,
         _ => return,
     };
-    with_state(|st| {
-        st.audio
-            .send_command(EngineCommand::TrackAction(idx.max(0) as usize, cmd));
-    });
+    push_cmd(EngineCommand::TrackAction(idx.max(0) as usize, cmd));
 }
 
 #[no_mangle]
@@ -152,10 +362,10 @@ pub extern "system" fn Java_com_hp3631l_loopstation_NativeEngine_setTrackVolume(
     idx: jint,
     vol: jfloat,
 ) {
-    with_state(|st| {
-        st.audio
-            .send_command(EngineCommand::SetTrackVolume(idx.max(0) as usize, vol.clamp(0.0, 1.5)));
-    });
+    push_cmd(EngineCommand::SetTrackVolume(
+        idx.max(0) as usize,
+        vol.clamp(0.0, 1.5),
+    ));
 }
 
 #[no_mangle]
@@ -168,12 +378,12 @@ pub extern "system" fn Java_com_hp3631l_loopstation_NativeEngine_setTrackFlag(
 ) {
     let on = enabled != 0;
     let i = idx.max(0) as usize;
-    with_state(|st| match flag {
-        0 => st.audio.send_command(EngineCommand::SetTrackReverse(i, on)),
-        1 => st.audio.send_command(EngineCommand::SetTrackOneShot(i, on)),
-        2 => st.audio.send_command(EngineCommand::SetTrackLoopSync(i, on)),
+    match flag {
+        0 => push_cmd(EngineCommand::SetTrackReverse(i, on)),
+        1 => push_cmd(EngineCommand::SetTrackOneShot(i, on)),
+        2 => push_cmd(EngineCommand::SetTrackLoopSync(i, on)),
         _ => {}
-    });
+    }
 }
 
 #[no_mangle]
@@ -182,19 +392,19 @@ pub extern "system" fn Java_com_hp3631l_loopstation_NativeEngine_globalAction(
     _class: JClass,
     action: jint,
 ) {
-    with_state(|st| match action {
-        0 => st.audio.send_command(EngineCommand::StartAll),
-        1 => st.audio.send_command(EngineCommand::StopAll),
-        2 => st.audio.send_command(EngineCommand::ClearAll),
+    match action {
+        0 => push_cmd(EngineCommand::StartAll),
+        1 => push_cmd(EngineCommand::StopAll),
+        2 => push_cmd(EngineCommand::ClearAll),
         3 => {
             let now = std::time::SystemTime::now()
                 .duration_since(std::time::UNIX_EPOCH)
                 .map(|d| d.as_secs_f64())
                 .unwrap_or(0.0);
-            st.audio.send_command(EngineCommand::TapTempo(now));
+            push_cmd(EngineCommand::TapTempo(now));
         }
         _ => {}
-    });
+    }
 }
 
 #[no_mangle]
@@ -205,17 +415,17 @@ pub extern "system" fn Java_com_hp3631l_loopstation_NativeEngine_setGlobalFlag(
     enabled: jboolean,
 ) {
     let on = enabled != 0;
-    with_state(|st| match flag {
-        0 => st.audio.send_command(EngineCommand::SetMetronomeEnabled(on)),
-        1 => st.audio.send_command(EngineCommand::SetQuantize(on)),
-        2 => st.audio.send_command(EngineCommand::SetMonitorEnabled(on)),
-        3 => st.audio.send_command(EngineCommand::SetPlayMode(if on {
+    match flag {
+        0 => push_cmd(EngineCommand::SetMetronomeEnabled(on)),
+        1 => push_cmd(EngineCommand::SetQuantize(on)),
+        2 => push_cmd(EngineCommand::SetMonitorEnabled(on)),
+        3 => push_cmd(EngineCommand::SetPlayMode(if on {
             PlayMode::Single
         } else {
             PlayMode::Multi
         })),
         _ => {}
-    });
+    }
 }
 
 #[no_mangle]
@@ -225,13 +435,13 @@ pub extern "system" fn Java_com_hp3631l_loopstation_NativeEngine_setGlobalFloat(
     param: jint,
     val: jfloat,
 ) {
-    with_state(|st| match param {
-        0 => st.audio.send_command(EngineCommand::SetMasterBpm(val.clamp(40.0, 240.0))),
-        1 => st.audio.send_command(EngineCommand::SetInputGain(val.clamp(0.0, 2.5))),
-        2 => st.audio.send_command(EngineCommand::SetMasterVolume(val.clamp(0.0, 1.5))),
-        3 => st.audio.send_command(EngineCommand::SetMetronomeVolume(val.clamp(0.0, 1.5))),
+    match param {
+        0 => push_cmd(EngineCommand::SetMasterBpm(val.clamp(40.0, 240.0))),
+        1 => push_cmd(EngineCommand::SetInputGain(val.clamp(0.0, 2.5))),
+        2 => push_cmd(EngineCommand::SetMasterVolume(val.clamp(0.0, 1.5))),
+        3 => push_cmd(EngineCommand::SetMetronomeVolume(val.clamp(0.0, 1.5))),
         _ => {}
-    });
+    }
 }
 
 #[no_mangle]
@@ -241,63 +451,41 @@ pub extern "system" fn Java_com_hp3631l_loopstation_NativeEngine_setInputFx(
     param: jint,
     val: jfloat,
 ) {
-    with_state(|st| {
+    let fx_copy = if let Ok(mut fx) = input_fx_state().lock() {
         match param {
-            0 => st.input_fx.gate_thresh = val.clamp(0.0, 0.15),
-            1 => st.input_fx.sub_mix = val.clamp(0.0, 1.0),
-            2 => st.input_fx.comp_amount = val.clamp(0.0, 1.0),
-            3 => st.input_fx.drive = val.clamp(0.0, 1.0),
-            4 => st.input_fx.chorus_mix = val.clamp(0.0, 1.0),
-            5 => st.input_fx.filter_cutoff = val.clamp(-1.0, 1.0),
-            6 => st.input_fx.delay_mix = val.clamp(0.0, 1.0),
-            7 => st.input_fx.delay_time_ms = val.clamp(40.0, 900.0),
-            8 => st.input_fx.reverb_mix = val.clamp(0.0, 1.0),
-            9 => st.input_fx = FxSettings::default(),
+            0 => fx.gate_thresh = val.clamp(0.0, 0.15),
+            1 => fx.sub_mix = val.clamp(0.0, 1.0),
+            2 => fx.comp_amount = val.clamp(0.0, 1.0),
+            3 => fx.drive = val.clamp(0.0, 1.0),
+            4 => fx.chorus_mix = val.clamp(0.0, 1.0),
+            5 => fx.filter_cutoff = val.clamp(-1.0, 1.0),
+            6 => fx.delay_mix = val.clamp(0.0, 1.0),
+            7 => fx.delay_time_ms = val.clamp(40.0, 900.0),
+            8 => fx.reverb_mix = val.clamp(0.0, 1.0),
+            9 => *fx = FxSettings::default(),
             _ => return,
         }
-        st.audio.send_command(EngineCommand::SetInputFx(st.input_fx));
-    });
+        *fx
+    } else {
+        return;
+    };
+    push_cmd(EngineCommand::SetInputFx(fx_copy));
 }
 
-/// Fills a float array with:
-/// [0]=bpm, [1]=beat, [2]=in_peak, [3]=out_peak, [4]=track_count,
-/// then for each track (stride 9):
-///   state, playhead_norm, loop_seconds, undo_depth, redo_depth, peak, reverse, one_shot, loop_sync
 #[no_mangle]
 pub extern "system" fn Java_com_hp3631l_loopstation_NativeEngine_pollTelemetry(
     env: JNIEnv,
     _class: JClass,
     out: JFloatArray,
 ) -> jint {
-    let Some(data) = with_state(|st| {
-        if let Some(tel) = st.audio.poll_telemetry() {
-            st.last_bpm = tel.bpm;
-            st.last_beat = tel.current_beat;
-            st.last_in_peak = tel.input_peak_l.max(tel.input_peak_r);
-            st.last_out_peak = tel.master_peak_l.max(tel.master_peak_r);
-            st.last_track_count = tel.tracks.len();
-            st.last_tracks.clear();
-            for t in &tel.tracks {
-                st.last_tracks.push((
-                    state_code(t.state),
-                    t.playhead_norm,
-                    t.loop_seconds,
-                    t.undo_depth as i32,
-                    t.redo_depth as i32,
-                    t.peak_l.max(t.peak_r),
-                    t.reverse,
-                    t.one_shot,
-                    t.loop_sync,
-                ));
-            }
-        }
-        let mut v = Vec::with_capacity(5 + st.last_tracks.len() * 9);
-        v.push(st.last_bpm);
-        v.push(st.last_beat as f32);
-        v.push(st.last_in_peak);
-        v.push(st.last_out_peak);
-        v.push(st.last_track_count as f32);
-        for t in &st.last_tracks {
+    let data = if let Ok(snap) = telemetry_state().try_lock() {
+        let mut v = Vec::with_capacity(5 + snap.tracks.len() * 9);
+        v.push(snap.bpm);
+        v.push(snap.beat as f32);
+        v.push(snap.in_peak);
+        v.push(snap.out_peak);
+        v.push(snap.tracks.len() as f32);
+        for t in &snap.tracks {
             v.push(t.0 as f32);
             v.push(t.1);
             v.push(t.2);
@@ -309,7 +497,7 @@ pub extern "system" fn Java_com_hp3631l_loopstation_NativeEngine_pollTelemetry(
             v.push(if t.8 { 1.0 } else { 0.0 });
         }
         v
-    }) else {
+    } else {
         return 0;
     };
 
@@ -327,41 +515,94 @@ pub extern "system" fn Java_com_hp3631l_loopstation_NativeEngine_getLastError(
     env: JNIEnv,
     _class: JClass,
 ) -> jstring {
-    let init_err = LAST_INIT_ERROR
+    let msg = LAST_ERROR
         .get()
         .and_then(|m| m.lock().ok().map(|g| g.clone()))
         .unwrap_or_default();
-    let msg = if !init_err.is_empty() {
-        init_err
-    } else {
-        with_state(|st| st.audio.last_error.clone().unwrap_or_default()).unwrap_or_default()
-    };
     env.new_string(msg)
         .map(|s| s.into_raw())
         .unwrap_or(std::ptr::null_mut())
 }
 
 #[no_mangle]
-pub extern "system" fn Java_com_hp3631l_loopstation_NativeEngine_getStatusLine(
-    env: JNIEnv,
-    _class: JClass,
-) -> jstring {
-    let msg = with_state(|st| st.audio.status_line()).unwrap_or_else(|| "UNINIT".to_string());
-    env.new_string(msg)
-        .map(|s| s.into_raw())
-        .unwrap_or(std::ptr::null_mut())
-}
-
-#[no_mangle]
-pub extern "system" fn Java_com_hp3631l_loopstation_NativeEngine_rebuildStreams(
+pub extern "system" fn Java_com_hp3631l_loopstation_NativeEngine_getBlocksProcessed(
     _env: JNIEnv,
     _class: JClass,
-) -> jboolean {
-    let res = catch_unwind(AssertUnwindSafe(|| {
-        with_state(|st| st.audio.rebuild_audio_streams().is_ok()).unwrap_or(false)
-    }));
-    match res {
-        Ok(true) => 1,
-        _ => 0,
+) -> jint {
+    BLOCKS_PROCESSED.load(Ordering::Relaxed) as jint
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn metronome_produces_real_audible_pcm_samples() {
+        let mut st = AudioEngineState {
+            engine: LooperEngine::new(48000.0),
+            stereo_in: vec![0.0; 512 * 2],
+            stereo_out: vec![0.0; 512 * 2],
+            in_i16_scratch: vec![0; 512],
+            out_i16_scratch: vec![0; 512 * 2],
+            tel_counter: 0,
+        };
+        let in_buf = vec![0i16; 512];
+        let mut out_buf = vec![0i16; 512 * 2];
+
+        // 1. Silence when metronome is off and no tracks playing
+        let silent_peak = process_i16_block(&mut st, &in_buf, &mut out_buf, 512);
+        assert_eq!(silent_peak, 0.0, "Expected silence with MET off");
+
+        // 2. Enable metronome -> immediate audible click on beat 0!
+        push_cmd(EngineCommand::SetMetronomeEnabled(true));
+        let mut max_peak = 0.0_f32;
+        let mut max_i16 = 0i16;
+        for _ in 0..50 {
+            let pk = process_i16_block(&mut st, &in_buf, &mut out_buf, 512);
+            max_peak = max_peak.max(pk);
+            for &s in &out_buf {
+                max_i16 = max_i16.max(s.saturating_abs());
+            }
+        }
+        assert!(
+            max_peak > 0.25 && max_i16 > 8000,
+            "Metronome click too quiet or missing: peak={max_peak}, max_i16={max_i16}"
+        );
+    }
+
+    #[test]
+    fn loop_record_and_playback_produces_nonzero_pcm() {
+        let mut st = AudioEngineState {
+            engine: LooperEngine::new(48000.0),
+            stereo_in: vec![0.0; 512 * 2],
+            stereo_out: vec![0.0; 512 * 2],
+            in_i16_scratch: vec![0; 512],
+            out_i16_scratch: vec![0; 512 * 2],
+            tel_counter: 0,
+        };
+        let mut out_buf = vec![0i16; 512 * 2];
+
+        // Record a 440 Hz tone into track 0
+        st.engine
+            .handle_command(EngineCommand::TrackAction(0, TrackCmd::RecPlayDub));
+        for b in 0..30 {
+            let in_buf: Vec<i16> = (0..512)
+                .map(|i| {
+                    let t = (b * 512 + i) as f32 / 48000.0;
+                    ((2.0 * std::f32::consts::PI * 440.0 * t).sin() * 14000.0) as i16
+                })
+                .collect();
+            process_i16_block(&mut st, &in_buf, &mut out_buf, 512);
+        }
+
+        // Switch to playback with silent mic
+        st.engine
+            .handle_command(EngineCommand::TrackAction(0, TrackCmd::RecPlayDub));
+        let silent = vec![0i16; 512];
+        let mut play_peak = 0.0_f32;
+        for _ in 0..10 {
+            play_peak = play_peak.max(process_i16_block(&mut st, &silent, &mut out_buf, 512));
+        }
+        assert!(play_peak > 0.2, "Loop playback was silent: peak={play_peak}");
     }
 }

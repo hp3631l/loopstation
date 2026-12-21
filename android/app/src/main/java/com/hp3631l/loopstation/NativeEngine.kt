@@ -1,14 +1,13 @@
 package com.hp3631l.loopstation
 
-import android.content.Context
-
 object NativeEngine {
     init {
-        System.loadLibrary("c++_shared")
         System.loadLibrary("loopstation_engine")
     }
 
-    external fun init(context: Context): Boolean
+    external fun init(sampleRate: Float): Boolean
+    external fun setSampleRate(sampleRate: Float)
+    external fun processBlock(inMono: ShortArray, inFrames: Int, outStereo: ShortArray, frames: Int): Float
     external fun trackAction(idx: Int, action: Int)
     external fun setTrackVolume(idx: Int, vol: Float)
     external fun setTrackFlag(idx: Int, flag: Int, enabled: Boolean)
@@ -18,8 +17,7 @@ object NativeEngine {
     external fun setInputFx(param: Int, value: Float)
     external fun pollTelemetry(out: FloatArray): Int
     external fun getLastError(): String
-    external fun getStatusLine(): String
-    external fun rebuildStreams(): Boolean
+    external fun getBlocksProcessed(): Int
 
     // Track actions
     const val ACT_REC_PLAY_DUB = 0

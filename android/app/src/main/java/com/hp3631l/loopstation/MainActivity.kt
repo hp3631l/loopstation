@@ -8,11 +8,16 @@ import android.graphics.Typeface
 import android.graphics.drawable.GradientDrawable
 import android.media.AudioAttributes
 import android.media.AudioFocusRequest
+import android.media.AudioFormat
 import android.media.AudioManager
+import android.media.AudioRecord
+import android.media.AudioTrack
+import android.media.MediaRecorder
 import android.os.Build
 import android.os.Bundle
 import android.os.Handler
 import android.os.Looper
+import android.os.Process
 import android.view.Gravity
 import android.view.View
 import android.view.WindowManager
@@ -44,8 +49,26 @@ class MainActivity : AppCompatActivity() {
 
     private val handler = Handler(Looper.getMainLooper())
     private val telemetryBuf = FloatArray(5 + 16 * 9)
-    private var engineReady = false
-    private var statusTick = 0
+    @Volatile private var engineReady = false
+    @Volatile private var audioRunning = false
+    @Volatile private var outStatusText = "INIT"
+    @Volatile private var inStatusText = "WAIT"
+    @Volatile private var outPeakLive = 0f
+    @Volatile private var outWrites = 0L
+    @Volatile private var inReads = 0L
+    @Volatile private var activeSampleRate = 48000
+    private var outputThread: Thread? = null
+    private var inputThread: Thread? = null
+    private var activeAudioTrack: AudioTrack? = null
+    private var activeAudioRecord: AudioRecord? = null
+
+    // Lock-free single-producer/single-consumer ring buffer for mic PCM (mono i16)
+    private val micRingSize = 16384
+    private val micRingMask = micRingSize - 1
+    private val micRing = ShortArray(micRingSize)
+    private val micWriteIdx = java.util.concurrent.atomic.AtomicInteger(0)
+    private val micReadIdx = java.util.concurrent.atomic.AtomicInteger(0)
+
     private var audioManager: AudioManager? = null
     private var audioFocusRequest: AudioFocusRequest? = null
 
@@ -87,6 +110,7 @@ class MainActivity : AppCompatActivity() {
 
     private val pollRunnable = object : Runnable {
         override fun run() {
+            statusText.text = formatStatusLine()
             if (engineReady) {
                 updateTelemetry()
             }
@@ -101,11 +125,15 @@ class MainActivity : AppCompatActivity() {
         window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
         setContentView(buildRootView())
 
+        // Always start audio output immediately (so MET works even before/without mic permission!)
+        startEngineAndOutput()
+
         if (ContextCompat.checkSelfPermission(this, Manifest.permission.RECORD_AUDIO)
             == PackageManager.PERMISSION_GRANTED
         ) {
-            startEngine()
+            startMicInput()
         } else {
+            inStatusText = "NO MIC PERM"
             ActivityCompat.requestPermissions(
                 this,
                 arrayOf(Manifest.permission.RECORD_AUDIO),
@@ -122,10 +150,10 @@ class MainActivity : AppCompatActivity() {
         super.onRequestPermissionsResult(requestCode, permissions, grantResults)
         if (requestCode == REQ_AUDIO) {
             if (grantResults.isNotEmpty() && grantResults[0] == PackageManager.PERMISSION_GRANTED) {
-                startEngine()
+                startMicInput()
             } else {
-                statusText.text = "MIC PERMISSION REQUIRED"
-                Toast.makeText(this, "Grant microphone access to loop audio", Toast.LENGTH_LONG).show()
+                inStatusText = "MIC DENIED"
+                Toast.makeText(this, "Mic denied — metronome/playback still work", Toast.LENGTH_LONG).show()
             }
         }
     }
@@ -167,35 +195,302 @@ class MainActivity : AppCompatActivity() {
         }
     }
 
-    private fun startEngine() {
-        if (engineReady) return
-        requestAudioFocusSafely()
-        try {
-            val ok = NativeEngine.init(applicationContext)
-            val err = NativeEngine.getLastError()
-            if (ok) {
-                engineReady = true
-                val status = NativeEngine.getStatusLine()
-                statusText.text = if (status.isNotBlank()) status else if (err.isBlank()) "RC-505mkII · READY" else "AUDIO: $err"
-            } else {
-                statusText.text = if (err.isBlank()) "ENGINE INIT FAILED" else "ENGINE ERR: $err"
+    private fun openAudioTrack(): Pair<AudioTrack, Int>? {
+        val rates = intArrayOf(48000, 44100)
+        for (rate in rates) {
+            val minBytes = AudioTrack.getMinBufferSize(
+                rate,
+                AudioFormat.CHANNEL_OUT_STEREO,
+                AudioFormat.ENCODING_PCM_16BIT
+            )
+            if (minBytes <= 0) continue
+            val bufBytes = maxOf(minBytes, 512 * 2 * 2 * 2) // at least ~1024 stereo frames
+
+            // Try modern AudioTrack.Builder (low-latency USAGE_MEDIA / CONTENT_TYPE_MUSIC)
+            try {
+                val attrs = AudioAttributes.Builder()
+                    .setUsage(AudioAttributes.USAGE_MEDIA)
+                    .setContentType(AudioAttributes.CONTENT_TYPE_MUSIC)
+                    .build()
+                val fmt = AudioFormat.Builder()
+                    .setEncoding(AudioFormat.ENCODING_PCM_16BIT)
+                    .setSampleRate(rate)
+                    .setChannelMask(AudioFormat.CHANNEL_OUT_STEREO)
+                    .build()
+                val builder = AudioTrack.Builder()
+                    .setAudioAttributes(attrs)
+                    .setAudioFormat(fmt)
+                    .setBufferSizeInBytes(bufBytes)
+                    .setTransferMode(AudioTrack.MODE_STREAM)
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                    builder.setPerformanceMode(AudioTrack.PERFORMANCE_MODE_LOW_LATENCY)
+                }
+                val track = builder.build()
+                if (track.state == AudioTrack.STATE_INITIALIZED) {
+                    track.setVolume(1.0f)
+                    return Pair(track, rate)
+                }
+                track.release()
+            } catch (_: Throwable) {
             }
-        } catch (t: Throwable) {
-            statusText.text = "ENGINE ERR: ${t.message}"
+
+            // Classic fallback constructor (works on every Android version/ROM)
+            try {
+                @Suppress("DEPRECATION")
+                val track = AudioTrack(
+                    AudioManager.STREAM_MUSIC,
+                    rate,
+                    AudioFormat.CHANNEL_OUT_STEREO,
+                    AudioFormat.ENCODING_PCM_16BIT,
+                    bufBytes,
+                    AudioTrack.MODE_STREAM
+                )
+                if (track.state == AudioTrack.STATE_INITIALIZED) {
+                    track.setVolume(1.0f)
+                    return Pair(track, rate)
+                }
+                track.release()
+            } catch (_: Throwable) {
+            }
         }
+        return null
+    }
+
+    private fun startEngineAndOutput() {
+        stopAudioThreads()
+        requestAudioFocusSafely()
+        audioRunning = true
+        outStatusText = "STARTING"
+
+        val t = Thread({
+            Process.setThreadPriority(Process.THREAD_PRIORITY_URGENT_AUDIO)
+            val pair = openAudioTrack()
+            if (pair == null) {
+                outStatusText = "AT INIT FAIL"
+                return@Thread
+            }
+            val (track, rate) = pair
+            activeAudioTrack = track
+            activeSampleRate = rate
+
+            try {
+                val ok = NativeEngine.init(rate.toFloat())
+                if (!ok) {
+                    outStatusText = "ENG ERR: ${NativeEngine.getLastError()}"
+                    track.release()
+                    activeAudioTrack = null
+                    return@Thread
+                }
+                NativeEngine.setSampleRate(rate.toFloat())
+                engineReady = true
+            } catch (e: Throwable) {
+                outStatusText = "JNI ERR: ${e.message}"
+                track.release()
+                activeAudioTrack = null
+                return@Thread
+            }
+
+            val blockFrames = 256
+            val inBlock = ShortArray(blockFrames)
+            val outBlock = ShortArray(blockFrames * 2)
+            outWrites = 0L
+
+            try {
+                track.play()
+                outStatusText = "AT ${rate / 1000}k"
+            } catch (e: Throwable) {
+                outStatusText = "PLAY ERR: ${e.message}"
+                track.release()
+                activeAudioTrack = null
+                return@Thread
+            }
+
+            while (audioRunning) {
+                // Pull up to blockFrames from mic ring buffer; trim excess to keep latency low
+                val w = micWriteIdx.get()
+                var r = micReadIdx.get()
+                var avail = w - r
+                if (avail > blockFrames * 4) {
+                    r = w - blockFrames * 2
+                    micReadIdx.set(r)
+                    avail = w - r
+                }
+                val toRead = minOf(maxOf(avail, 0), blockFrames)
+                for (i in 0 until toRead) {
+                    inBlock[i] = micRing[(r + i) and micRingMask]
+                }
+                if (toRead > 0) {
+                    micReadIdx.set(r + toRead)
+                }
+
+                val pk = NativeEngine.processBlock(inBlock, toRead, outBlock, blockFrames)
+                if (pk > outPeakLive * 0.85f) {
+                    outPeakLive = pk
+                } else {
+                    outPeakLive *= 0.85f
+                }
+
+                val written = track.write(outBlock, 0, blockFrames * 2)
+                if (written < 0) {
+                    outStatusText = "WR ERR $written"
+                    break
+                }
+                outWrites++
+            }
+
+            try {
+                track.stop()
+            } catch (_: Throwable) {
+            }
+            track.release()
+            if (activeAudioTrack === track) activeAudioTrack = null
+        }, "LoopstationAudioOut")
+        t.isDaemon = true
+        outputThread = t
+        t.start()
+    }
+
+    private fun startMicInput() {
+        if (inputThread?.isAlive == true) return
+        if (ContextCompat.checkSelfPermission(this, Manifest.permission.RECORD_AUDIO)
+            != PackageManager.PERMISSION_GRANTED
+        ) {
+            inStatusText = "NO MIC PERM"
+            return
+        }
+        inStatusText = "STARTING"
+
+        val t = Thread({
+            Process.setThreadPriority(Process.THREAD_PRIORITY_URGENT_AUDIO)
+            val preferred = activeSampleRate
+            val rates = if (preferred == 44100) intArrayOf(44100, 48000) else intArrayOf(48000, 44100)
+            var rec: AudioRecord? = null
+            var chosenRate = preferred
+
+            for (rate in rates) {
+                val minBytes = AudioRecord.getMinBufferSize(
+                    rate,
+                    AudioFormat.CHANNEL_IN_MONO,
+                    AudioFormat.ENCODING_PCM_16BIT
+                )
+                if (minBytes <= 0) continue
+                val bufBytes = maxOf(minBytes, 512 * 2 * 2)
+                try {
+                    val candidate = AudioRecord(
+                        MediaRecorder.AudioSource.MIC,
+                        rate,
+                        AudioFormat.CHANNEL_IN_MONO,
+                        AudioFormat.ENCODING_PCM_16BIT,
+                        bufBytes
+                    )
+                    if (candidate.state == AudioRecord.STATE_INITIALIZED) {
+                        rec = candidate
+                        chosenRate = rate
+                        break
+                    }
+                    candidate.release()
+                } catch (_: Throwable) {
+                }
+            }
+
+            if (rec == null) {
+                inStatusText = "AR INIT FAIL"
+                return@Thread
+            }
+            activeAudioRecord = rec
+            inReads = 0L
+
+            try {
+                rec.startRecording()
+                inStatusText = "AR ${chosenRate / 1000}k"
+            } catch (e: Throwable) {
+                inStatusText = "REC ERR: ${e.message}"
+                rec.release()
+                activeAudioRecord = null
+                return@Thread
+            }
+
+            val buf = ShortArray(256)
+            while (audioRunning) {
+                val n = rec.read(buf, 0, buf.size)
+                if (n < 0) {
+                    inStatusText = "RD ERR $n"
+                    break
+                }
+                if (n > 0) {
+                    val w = micWriteIdx.get()
+                    for (i in 0 until n) {
+                        micRing[(w + i) and micRingMask] = buf[i]
+                    }
+                    micWriteIdx.set(w + n)
+                    inReads++
+                }
+            }
+
+            try {
+                rec.stop()
+            } catch (_: Throwable) {
+            }
+            rec.release()
+            if (activeAudioRecord === rec) activeAudioRecord = null
+        }, "LoopstationAudioIn")
+        t.isDaemon = true
+        inputThread = t
+        t.start()
+    }
+
+    private fun stopAudioThreads() {
+        audioRunning = false
+        try {
+            activeAudioTrack?.pause()
+            activeAudioTrack?.flush()
+        } catch (_: Throwable) {
+        }
+        try {
+            activeAudioRecord?.stop()
+        } catch (_: Throwable) {
+        }
+        try {
+            outputThread?.join(500)
+        } catch (_: Throwable) {
+        }
+        try {
+            inputThread?.join(500)
+        } catch (_: Throwable) {
+        }
+        outputThread = null
+        inputThread = null
+    }
+
+    private fun formatStatusLine(): String {
+        val vol = audioManager?.getStreamVolume(AudioManager.STREAM_MUSIC) ?: -1
+        val maxVol = audioManager?.getStreamMaxVolume(AudioManager.STREAM_MUSIC) ?: 1
+        val volTag = if (vol == 0) " [MUTED!]" else " v$vol/$maxVol"
+        return "OUT:$outStatusText #$outWrites pk=${String.format("%.2f", outPeakLive)}$volTag | IN:$inStatusText #$inReads"
     }
 
     override fun onResume() {
         super.onResume()
+        if (!audioRunning) {
+            startEngineAndOutput()
+            if (ContextCompat.checkSelfPermission(this, Manifest.permission.RECORD_AUDIO)
+                == PackageManager.PERMISSION_GRANTED
+            ) {
+                startMicInput()
+            }
+        }
         handler.post(pollRunnable)
     }
 
     override fun onPause() {
-        super.onPause()
         handler.removeCallbacks(pollRunnable)
+        stopAudioThreads()
+        abandonAudioFocusSafely()
+        super.onPause()
     }
 
     override fun onDestroy() {
+        stopAudioThreads()
         abandonAudioFocusSafely()
         super.onDestroy()
     }
@@ -262,16 +557,11 @@ class MainActivity : AppCompatActivity() {
             textSize = 9.5f
             typeface = Typeface.MONOSPACE
             setOnClickListener {
-                if (engineReady) {
-                    requestAudioFocusSafely()
-                    val ok = NativeEngine.rebuildStreams()
-                    statusText.text = NativeEngine.getStatusLine()
-                    Toast.makeText(
-                        this@MainActivity,
-                        if (ok) "Audio streams rebuilt" else "Audio rebuild failed",
-                        Toast.LENGTH_SHORT
-                    ).show()
-                }
+                stopAudioThreads()
+                startEngineAndOutput()
+                startMicInput()
+                statusText.text = formatStatusLine()
+                Toast.makeText(this@MainActivity, "Audio restarted", Toast.LENGTH_SHORT).show()
             }
         }
         bpmCol.addView(bpmText)
@@ -727,15 +1017,7 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun updateTelemetry() {
-        statusTick++
-        if (statusTick >= 10) {
-            statusTick = 0
-            try {
-                val status = NativeEngine.getStatusLine()
-                if (status.isNotBlank()) statusText.text = status
-            } catch (_: Throwable) {
-            }
-        }
+        statusText.text = formatStatusLine()
         val count = NativeEngine.pollTelemetry(telemetryBuf)
         if (count < 5) return
         val bpm = telemetryBuf[0]

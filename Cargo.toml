@@ -8,3 +8,7 @@ description = "Boss RC-505 style live performance loopstation for Linux"
 cpal = "0.15"
 eframe = "0.29"
 rtrb = "0.3"
+
+[features]
+default = []
+no-cpal = []

@@ -5,13 +5,14 @@ edition = "2021"
 
 [lib]
 name = "loopstation_engine"
-crate-type = ["cdylib"]
+crate-type = ["cdylib", "rlib"]
 
 [dependencies]
-cpal = "0.15"
-rtrb = "0.3"
 jni = "0.21"
-ndk-context = "0.1"
+
+[features]
+default = ["no-cpal"]
+no-cpal = []
 
 [profile.release]
 opt-level = 3
