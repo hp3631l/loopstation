@@ -62,7 +62,7 @@ jobs:
           EOF
           echo "AAudio constants verified!"
           rm -rf ../android/app/src/main/jniLibs
-          cargo ndk -t arm64-v8a -p 28 -o ../android/app/src/main/jniLibs build --release
+          cargo ndk -t arm64-v8a --platform 28 -o ../android/app/src/main/jniLibs build --release
           echo "=== NEEDED libraries ==="
           readelf -d ../android/app/src/main/jniLibs/arm64-v8a/libloopstation_engine.so | grep NEEDED
           echo "=== Check no libc++_shared dependency ==="
