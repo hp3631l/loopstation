@@ -6,6 +6,9 @@ object NativeEngine {
     }
 
     external fun init(sampleRate: Float): Boolean
+    external fun startAAudio(wantMic: Boolean): Boolean
+    external fun stopAAudio()
+    external fun getAAudioStatus(): String
     external fun setSampleRate(sampleRate: Float)
     external fun processBlock(inMono: ShortArray, inFrames: Int, outStereo: ShortArray, frames: Int): Float
     external fun trackAction(idx: Int, action: Int)

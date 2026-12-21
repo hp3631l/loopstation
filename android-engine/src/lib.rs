@@ -1,5 +1,7 @@
 #[path = "../../src/engine/mod.rs"]
 pub mod engine;
+#[cfg(target_os = "android")]
+mod aaudio;
 
 use engine::dsp::FxSettings;
 use engine::track::TrackState;
@@ -31,16 +33,20 @@ impl Default for TelemetrySnapshot {
     }
 }
 
-struct AudioEngineState {
-    engine: LooperEngine,
-    stereo_in: Vec<f32>,
-    stereo_out: Vec<f32>,
+pub(crate) struct AudioEngineState {
+    pub(crate) engine: LooperEngine,
+    pub(crate) stereo_in: Vec<f32>,
+    pub(crate) stereo_out: Vec<f32>,
     in_i16_scratch: Vec<i16>,
     out_i16_scratch: Vec<i16>,
     tel_counter: usize,
 }
 
 static ENGINE: OnceLock<Mutex<AudioEngineState>> = OnceLock::new();
+#[cfg(target_os = "android")]
+static AAUDIO_ENGINE: OnceLock<Mutex<Option<aaudio::FullDuplexAAudio>>> = OnceLock::new();
+#[cfg(target_os = "android")]
+static AAUDIO_HEAP_STATE: OnceLock<usize> = OnceLock::new();
 static CMD_QUEUE: OnceLock<Mutex<Vec<EngineCommand>>> = OnceLock::new();
 static INPUT_FX: OnceLock<Mutex<FxSettings>> = OnceLock::new();
 static TELEMETRY: OnceLock<Mutex<TelemetrySnapshot>> = OnceLock::new();
@@ -102,6 +108,150 @@ fn ensure_engine_initialized(sample_rate: f32) -> &'static Mutex<AudioEngineStat
 /// Converts mono `i16` mic samples to stereo `f32`, drains pending commands,
 /// runs `LooperEngine::process_block`, writes interleaved stereo `i16` output,
 /// and returns the block peak amplitude (`0.0..=1.0`).
+pub(crate) fn drain_commands_and_process(state: &mut AudioEngineState, frames: usize) -> f32 {
+    let needed = frames * 2;
+    if let Ok(mut q) = cmd_queue().try_lock() {
+        for cmd in q.drain(..) {
+            state.engine.handle_command(cmd);
+        }
+    }
+    state
+        .engine
+        .process_block(&state.stereo_in[..needed], &mut state.stereo_out[..needed]);
+
+    let mut peak = 0.0_f32;
+    for i in 0..needed {
+        peak = peak.max(state.stereo_out[i].abs());
+    }
+
+    state.tel_counter += frames;
+    if state.tel_counter >= 512 {
+        state.tel_counter = 0;
+        let tel = state.engine.telemetry();
+        if let Ok(mut snap) = telemetry_state().try_lock() {
+            snap.bpm = tel.bpm;
+            snap.beat = tel.current_beat;
+            snap.in_peak = tel.input_peak_l.max(tel.input_peak_r);
+            snap.out_peak = tel.master_peak_l.max(tel.master_peak_r);
+            snap.tracks.clear();
+            for t in &tel.tracks {
+                snap.tracks.push((
+                    state_code(t.state),
+                    t.playhead_norm,
+                    t.loop_seconds,
+                    t.undo_depth as i32,
+                    t.redo_depth as i32,
+                    t.peak_l.max(t.peak_r),
+                    t.reverse,
+                    t.one_shot,
+                    t.loop_sync,
+                ));
+            }
+        }
+    }
+
+    BLOCKS_PROCESSED.fetch_add(1, Ordering::Relaxed);
+    peak
+}
+
+#[cfg(target_os = "android")]
+fn aaudio_holder() -> &'static Mutex<Option<aaudio::FullDuplexAAudio>> {
+    AAUDIO_ENGINE.get_or_init(|| Mutex::new(None))
+}
+
+#[cfg(target_os = "android")]
+fn aaudio_state_ptr() -> *mut AudioEngineState {
+    let addr = *AAUDIO_HEAP_STATE.get_or_init(|| {
+        let boxed = Box::new(AudioEngineState {
+            engine: LooperEngine::new(48000.0),
+            stereo_in: vec![0.0; 4096 * 2],
+            stereo_out: vec![0.0; 4096 * 2],
+            in_i16_scratch: vec![0; 4096],
+            out_i16_scratch: vec![0; 4096 * 2],
+            tel_counter: 0,
+        });
+        Box::into_raw(boxed) as usize
+    });
+    addr as *mut AudioEngineState
+}
+
+#[no_mangle]
+pub extern "system" fn Java_com_hp3631l_loopstation_NativeEngine_startAAudio(
+    _env: JNIEnv,
+    _class: JClass,
+    want_mic: jboolean,
+) -> jboolean {
+    #[cfg(target_os = "android")]
+    {
+        let res = catch_unwind(AssertUnwindSafe(|| {
+            let Ok(mut slot) = aaudio_holder().lock() else {
+                return false;
+            };
+            if let Some(old) = slot.take() {
+                old.stop();
+            }
+            let ptr = aaudio_state_ptr();
+            match unsafe { aaudio::FullDuplexAAudio::start(ptr, want_mic != 0) } {
+                Ok(eng) => {
+                    // Low-latency MMAP path: default 20 ms round-trip compensation
+                    unsafe {
+                        let frames = (0.020 * (*ptr).engine.sample_rate()).round() as usize;
+                        for t in &mut (*ptr).engine.tracks {
+                            t.overdub_latency_frames = frames;
+                        }
+                    }
+                    *slot = Some(eng);
+                    true
+                }
+                Err(e) => {
+                    set_last_error(e);
+                    false
+                }
+            }
+        }));
+        match res {
+            Ok(true) => 1,
+            _ => 0,
+        }
+    }
+    #[cfg(not(target_os = "android"))]
+    {
+        let _ = want_mic;
+        0
+    }
+}
+
+#[no_mangle]
+pub extern "system" fn Java_com_hp3631l_loopstation_NativeEngine_stopAAudio(
+    _env: JNIEnv,
+    _class: JClass,
+) {
+    #[cfg(target_os = "android")]
+    if let Ok(mut slot) = aaudio_holder().lock() {
+        if let Some(old) = slot.take() {
+            old.stop();
+        }
+    }
+}
+
+#[no_mangle]
+pub extern "system" fn Java_com_hp3631l_loopstation_NativeEngine_getAAudioStatus(
+    env: JNIEnv,
+    _class: JClass,
+) -> jstring {
+    #[cfg(target_os = "android")]
+    let msg = aaudio_holder()
+        .try_lock()
+        .ok()
+        .and_then(|g| g.as_ref().map(|a| a.status_line()))
+        .unwrap_or_default();
+    #[cfg(not(target_os = "android"))]
+    let msg = String::new();
+    env.new_string(msg)
+        .map(|s| s.into_raw())
+        .unwrap_or(std::ptr::null_mut())
+}
+
 #[cfg(test)]
 pub(crate) fn process_i16_block(
     state: &mut AudioEngineState,

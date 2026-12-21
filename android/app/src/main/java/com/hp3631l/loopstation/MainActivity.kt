@@ -51,6 +51,7 @@ class MainActivity : AppCompatActivity() {
     private val telemetryBuf = FloatArray(5 + 16 * 9)
     @Volatile private var engineReady = false
     @Volatile private var audioRunning = false
+    @Volatile private var usingAAudio = false
     @Volatile private var outStatusText = "INIT"
     @Volatile private var inStatusText = "WAIT"
     @Volatile private var outPeakLive = 0f
@@ -129,20 +130,38 @@ class MainActivity : AppCompatActivity() {
         window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
         setContentView(buildRootView())
 
-        // Always start audio output immediately (so MET works even before/without mic permission!)
-        startEngineAndOutput()
+        val hasMic = ContextCompat.checkSelfPermission(this, Manifest.permission.RECORD_AUDIO) ==
+            PackageManager.PERMISSION_GRANTED
+        startBestAudio(hasMic)
 
-        if (ContextCompat.checkSelfPermission(this, Manifest.permission.RECORD_AUDIO)
-            == PackageManager.PERMISSION_GRANTED
-        ) {
-            startMicInput()
-        } else {
+        if (!hasMic) {
             inStatusText = "NO MIC PERM"
             ActivityCompat.requestPermissions(
                 this,
                 arrayOf(Manifest.permission.RECORD_AUDIO),
                 REQ_AUDIO
             )
+        }
+    }
+
+    private fun startBestAudio(hasMic: Boolean) {
+        stopAudioThreads()
+        requestAudioFocusSafely()
+        try {
+            if (NativeEngine.startAAudio(hasMic)) {
+                usingAAudio = true
+                engineReady = true
+                audioRunning = true
+                outStatusText = "AA INIT"
+                return
+            }
+        } catch (_: Throwable) {
+        }
+        // Automatic fallback to AudioTrack/AudioRecord if AAudio is unavailable
+        usingAAudio = false
+        startEngineAndOutput()
+        if (hasMic) {
+            startMicInput()
         }
     }
 
@@ -154,7 +173,11 @@ class MainActivity : AppCompatActivity() {
         super.onRequestPermissionsResult(requestCode, permissions, grantResults)
         if (requestCode == REQ_AUDIO) {
             if (grantResults.isNotEmpty() && grantResults[0] == PackageManager.PERMISSION_GRANTED) {
-                startMicInput()
+                if (usingAAudio) {
+                    startBestAudio(true)
+                } else {
+                    startMicInput()
+                }
             } else {
                 inStatusText = "MIC DENIED"
                 Toast.makeText(this, "Mic denied — metronome/playback still work", Toast.LENGTH_LONG).show()
@@ -510,6 +533,13 @@ class MainActivity : AppCompatActivity() {
 
     private fun stopAudioThreads() {
         audioRunning = false
+        if (usingAAudio) {
+            usingAAudio = false
+            try {
+                NativeEngine.stopAAudio()
+            } catch (_: Throwable) {
+            }
+        }
         try {
             activeAudioTrack?.pause()
             activeAudioTrack?.flush()
@@ -535,18 +565,23 @@ class MainActivity : AppCompatActivity() {
         val vol = audioManager?.getStreamVolume(AudioManager.STREAM_MUSIC) ?: -1
         val maxVol = audioManager?.getStreamMaxVolume(AudioManager.STREAM_MUSIC) ?: 1
         val volTag = if (vol == 0) " [MUTED!]" else " v$vol/$maxVol"
+        if (usingAAudio) {
+            val st = try {
+                NativeEngine.getAAudioStatus()
+            } catch (_: Throwable) {
+                "AA ERR"
+            }
+            return "$st$volTag"
+        }
         return "OUT:$outStatusText #$outWrites pk=${String.format("%.2f", outPeakLive)}$volTag | IN:$inStatusText #$inReads u$micUnderruns/o$micOverruns"
     }
 
     override fun onResume() {
         super.onResume()
         if (!audioRunning) {
-            startEngineAndOutput()
-            if (ContextCompat.checkSelfPermission(this, Manifest.permission.RECORD_AUDIO)
-                == PackageManager.PERMISSION_GRANTED
-            ) {
-                startMicInput()
-            }
+            val hasMic = ContextCompat.checkSelfPermission(this, Manifest.permission.RECORD_AUDIO) ==
+                PackageManager.PERMISSION_GRANTED
+            startBestAudio(hasMic)
         }
         handler.post(pollRunnable)
     }
@@ -626,11 +661,15 @@ class MainActivity : AppCompatActivity() {
             textSize = 9.5f
             typeface = Typeface.MONOSPACE
             setOnClickListener {
-                stopAudioThreads()
-                startEngineAndOutput()
-                startMicInput()
+                val hasMic = ContextCompat.checkSelfPermission(this@MainActivity, Manifest.permission.RECORD_AUDIO) ==
+                    PackageManager.PERMISSION_GRANTED
+                startBestAudio(hasMic)
                 statusText.text = formatStatusLine()
-                Toast.makeText(this@MainActivity, "Audio restarted", Toast.LENGTH_SHORT).show()
+                Toast.makeText(
+                    this@MainActivity,
+                    if (usingAAudio) "AAudio MMAP restarted" else "AudioTrack restarted",
+                    Toast.LENGTH_SHORT
+                ).show()
             }
         }
         bpmCol.addView(bpmText)
@@ -758,7 +797,7 @@ class MainActivity : AppCompatActivity() {
         ioRow.addView(makeSliderRow("MSTR", 90, 150, outMeter) { v ->
             if (engineReady) NativeEngine.setGlobalFloat(NativeEngine.GFLOAT_MASTER_VOL, v / 100f)
         })
-        ioRow.addView(makeLatencySliderRow("LAT", 55, 160) { ms ->
+        ioRow.addView(makeLatencySliderRow("LAT", 20, 160) { ms ->
             if (engineReady) NativeEngine.setGlobalFloat(4, ms.toFloat())
         })
         header.addView(ioRow)

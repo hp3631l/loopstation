@@ -42,8 +42,27 @@ jobs:
         env:
           RUSTFLAGS: "-C link-arg=-Wl,-z,max-page-size=16384"
         run: |
+          echo "=== Verify AAudio C ABI constants against NDK AAudio.h ==="
+          "$ANDROID_NDK_HOME/toolchains/llvm/prebuilt/linux-x86_64/bin/aarch64-linux-android28-clang" -x c -c -o /dev/null - <<'EOF'
+          #include <aaudio/AAudio.h>
+          _Static_assert(AAUDIO_OK == 0, "AAUDIO_OK");
+          _Static_assert(AAUDIO_DIRECTION_OUTPUT == 0, "DIR_OUT");
+          _Static_assert(AAUDIO_DIRECTION_INPUT == 1, "DIR_IN");
+          _Static_assert(AAUDIO_FORMAT_PCM_FLOAT == 2, "FMT_F32");
+          _Static_assert(AAUDIO_SHARING_MODE_EXCLUSIVE == 0, "SHARE_EXCL");
+          _Static_assert(AAUDIO_SHARING_MODE_SHARED == 1, "SHARE_SH");
+          _Static_assert(AAUDIO_PERFORMANCE_MODE_LOW_LATENCY == 12, "PERF_LL");
+          _Static_assert(AAUDIO_USAGE_MEDIA == 1, "USAGE_MEDIA");
+          _Static_assert(AAUDIO_CONTENT_TYPE_MUSIC == 2, "CT_MUSIC");
+          _Static_assert(AAUDIO_INPUT_PRESET_GENERIC == 1, "IN_GEN");
+          _Static_assert(AAUDIO_INPUT_PRESET_VOICE_RECOGNITION == 6, "IN_VR");
+          _Static_assert(AAUDIO_INPUT_PRESET_UNPROCESSED == 9, "IN_RAW");
+          _Static_assert(AAUDIO_CALLBACK_RESULT_CONTINUE == 0, "CB_CONT");
+          _Static_assert(AAUDIO_CALLBACK_RESULT_STOP == 1, "CB_STOP");
+          EOF
+          echo "AAudio constants verified!"
           rm -rf ../android/app/src/main/jniLibs
-          cargo ndk -t arm64-v8a -o ../android/app/src/main/jniLibs build --release
+          cargo ndk -t arm64-v8a -p 28 -o ../android/app/src/main/jniLibs build --release
           echo "=== NEEDED libraries ==="
           readelf -d ../android/app/src/main/jniLibs/arm64-v8a/libloopstation_engine.so | grep NEEDED
           echo "=== Check no libc++_shared dependency ==="
