@@ -90,6 +90,8 @@ extern "C" {
     fn AAudioStream_setBufferSizeInFrames(stream: *mut AAudioStream, num_frames: i32) -> i32;
     fn AAudioStream_getXRunCount(stream: *mut AAudioStream) -> i32;
     fn AAudioStream_getChannelCount(stream: *mut AAudioStream) -> i32;
+    fn AAudioStream_getFramesRead(stream: *mut AAudioStream) -> i64;
+    fn AAudioStream_getFramesWritten(stream: *mut AAudioStream) -> i64;
 }
 
 pub struct FullDuplexAAudio {
@@ -112,12 +114,14 @@ unsafe impl Send for FullDuplexAAudio {}
 struct CallbackCtx {
     in_stream: *mut AAudioStream,
     in_channels: usize,
+    in_burst: i32,
     in_scratch: Vec<f32>,
     drain_scratch: Vec<f32>,
     last_mic_sample: f32,
     primed: bool,
     out_cb_count: AtomicU64,
     in_read_frames: AtomicU64,
+    in_drift_drains: AtomicU64,
     out_peak_bits: AtomicU64,
     last_error: AtomicI32,
     stopping: AtomicBool,
@@ -180,6 +184,33 @@ extern "C" fn data_callback(
                     break;
                 }
             }
+        }
+
+        // Keep input latency locked forever: if clock drift or OS jitter queues extra bursts,
+        // discard the oldest excess frames so latency never creeps upward over time.
+        let in_avail = unsafe {
+            AAudioStream_getFramesWritten(ctx.in_stream) - AAudioStream_getFramesRead(ctx.in_stream)
+        };
+        let max_queued = (ctx.in_burst as i64).max(num_frames as i64) + (num_frames as i64) * 2;
+        if in_avail > max_queued {
+            let cap_frames = (ctx.drain_scratch.len() / in_ch).min(256);
+            let mut left = ((in_avail - (num_frames as i64) * 2).max(0) as usize).min(2048);
+            while left > 0 {
+                let chunk = left.min(cap_frames) as i32;
+                let d = unsafe {
+                    AAudioStream_read(
+                        ctx.in_stream,
+                        ctx.drain_scratch.as_mut_ptr() as *mut c_void,
+                        chunk,
+                        0,
+                    )
+                };
+                if d <= 0 {
+                    break;
+                }
+                left -= d as usize;
+            }
+            ctx.in_drift_drains.fetch_add(1, Ordering::Relaxed);
         }
 
         let r = unsafe {
@@ -304,12 +335,14 @@ impl FullDuplexAAudio {
         let ctx = Box::into_raw(Box::new(CallbackCtx {
             in_stream: ptr::null_mut(),
             in_channels: 1,
+            in_burst: 0,
             in_scratch: vec![0.0_f32; 4096 * 2],
             drain_scratch: vec![0.0_f32; 1024 * 2],
             last_mic_sample: 0.0,
             primed: false,
             out_cb_count: AtomicU64::new(0),
             in_read_frames: AtomicU64::new(0),
+            in_drift_drains: AtomicU64::new(0),
             out_peak_bits: AtomicU64::new(0),
             last_error: AtomicI32::new(0),
             stopping: AtomicBool::new(false),
@@ -367,6 +400,7 @@ impl FullDuplexAAudio {
             }
             if !in_stream.is_null() {
                 in_burst = AAudioStream_getFramesPerBurst(in_stream).max(48);
+                (*ctx).in_burst = in_burst;
                 let _ = AAudioStream_setBufferSizeInFrames(in_stream, in_burst * 2);
                 in_exclusive = AAudioStream_getSharingMode(in_stream) == AAUDIO_SHARING_MODE_EXCLUSIVE;
                 (*ctx).in_channels = AAudioStream_getChannelCount(in_stream).max(1) as usize;
@@ -414,6 +448,7 @@ impl FullDuplexAAudio {
         let in_f = ctx.in_read_frames.load(Ordering::Relaxed);
         let pk = f32::from_bits(ctx.out_peak_bits.load(Ordering::Relaxed) as u32);
         let err = ctx.last_error.load(Ordering::Relaxed);
+        let drains = ctx.in_drift_drains.load(Ordering::Relaxed);
         let xrun = unsafe { AAudioStream_getXRunCount(self.out_stream) }.max(0);
         let om = if self.out_exclusive { "E" } else { "S" };
         let im = if self.in_stream.is_null() {
@@ -429,7 +464,7 @@ impl FullDuplexAAudio {
             String::new()
         };
         format!(
-            "OUT:AA-{om} {}k/{}/{} #{cb} pk={pk:.2} x{xrun}{err_tag} | IN:AA-{im} {} {}k/{} f{in_f}",
+            "OUT:AA-{om} {}k/{}/{} #{cb} pk={pk:.2} x{xrun}{err_tag} | IN:AA-{im} {} {}k/{} d{drains} f{in_f}",
             self.sample_rate / 1000,
             self.out_burst,
             self.out_buf_frames,
