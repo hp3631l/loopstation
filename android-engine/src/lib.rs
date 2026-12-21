@@ -340,3 +340,28 @@ pub extern "system" fn Java_com_hp3631l_loopstation_NativeEngine_getLastError(
         .map(|s| s.into_raw())
         .unwrap_or(std::ptr::null_mut())
 }
+
+#[no_mangle]
+pub extern "system" fn Java_com_hp3631l_loopstation_NativeEngine_getStatusLine(
+    env: JNIEnv,
+    _class: JClass,
+) -> jstring {
+    let msg = with_state(|st| st.audio.status_line()).unwrap_or_else(|| "UNINIT".to_string());
+    env.new_string(msg)
+        .map(|s| s.into_raw())
+        .unwrap_or(std::ptr::null_mut())
+}
+
+#[no_mangle]
+pub extern "system" fn Java_com_hp3631l_loopstation_NativeEngine_rebuildStreams(
+    _env: JNIEnv,
+    _class: JClass,
+) -> jboolean {
+    let res = catch_unwind(AssertUnwindSafe(|| {
+        with_state(|st| st.audio.rebuild_audio_streams().is_ok()).unwrap_or(false)
+    }));
+    match res {
+        Ok(true) => 1,
+        _ => 0,
+    }
+}

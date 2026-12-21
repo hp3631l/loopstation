@@ -18,6 +18,8 @@ object NativeEngine {
     external fun setInputFx(param: Int, value: Float)
     external fun pollTelemetry(out: FloatArray): Int
     external fun getLastError(): String
+    external fun getStatusLine(): String
+    external fun rebuildStreams(): Boolean
 
     // Track actions
     const val ACT_REC_PLAY_DUB = 0

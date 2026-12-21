@@ -6,6 +6,10 @@ import android.content.res.ColorStateList
 import android.graphics.Color
 import android.graphics.Typeface
 import android.graphics.drawable.GradientDrawable
+import android.media.AudioAttributes
+import android.media.AudioFocusRequest
+import android.media.AudioManager
+import android.os.Build
 import android.os.Bundle
 import android.os.Handler
 import android.os.Looper
@@ -41,6 +45,9 @@ class MainActivity : AppCompatActivity() {
     private val handler = Handler(Looper.getMainLooper())
     private val telemetryBuf = FloatArray(5 + 16 * 9)
     private var engineReady = false
+    private var statusTick = 0
+    private var audioManager: AudioManager? = null
+    private var audioFocusRequest: AudioFocusRequest? = null
 
     private var metOn = false
     private var qntOn = true
@@ -89,6 +96,8 @@ class MainActivity : AppCompatActivity() {
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        volumeControlStream = AudioManager.STREAM_MUSIC
+        audioManager = getSystemService(AUDIO_SERVICE) as? AudioManager
         window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
         setContentView(buildRootView())
 
@@ -121,14 +130,53 @@ class MainActivity : AppCompatActivity() {
         }
     }
 
+    private fun requestAudioFocusSafely() {
+        val am = audioManager ?: return
+        try {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                val attrs = AudioAttributes.Builder()
+                    .setUsage(AudioAttributes.USAGE_MEDIA)
+                    .setContentType(AudioAttributes.CONTENT_TYPE_MUSIC)
+                    .build()
+                val req = AudioFocusRequest.Builder(AudioManager.AUDIOFOCUS_GAIN)
+                    .setAudioAttributes(attrs)
+                    .setWillPauseWhenDucked(false)
+                    .build()
+                audioFocusRequest = req
+                am.requestAudioFocus(req)
+            } else {
+                @Suppress("DEPRECATION")
+                am.requestAudioFocus(null, AudioManager.STREAM_MUSIC, AudioManager.AUDIOFOCUS_GAIN)
+            }
+        } catch (_: Throwable) {
+            // Best-effort only; never block engine startup.
+        }
+    }
+
+    private fun abandonAudioFocusSafely() {
+        val am = audioManager ?: return
+        try {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                audioFocusRequest?.let { am.abandonAudioFocusRequest(it) }
+                audioFocusRequest = null
+            } else {
+                @Suppress("DEPRECATION")
+                am.abandonAudioFocus(null)
+            }
+        } catch (_: Throwable) {
+        }
+    }
+
     private fun startEngine() {
         if (engineReady) return
+        requestAudioFocusSafely()
         try {
             val ok = NativeEngine.init(applicationContext)
             val err = NativeEngine.getLastError()
             if (ok) {
                 engineReady = true
-                statusText.text = if (err.isBlank()) "RC-505mkII · READY" else "AUDIO: $err"
+                val status = NativeEngine.getStatusLine()
+                statusText.text = if (status.isNotBlank()) status else if (err.isBlank()) "RC-505mkII · READY" else "AUDIO: $err"
             } else {
                 statusText.text = if (err.isBlank()) "ENGINE INIT FAILED" else "ENGINE ERR: $err"
             }
@@ -145,6 +193,11 @@ class MainActivity : AppCompatActivity() {
     override fun onPause() {
         super.onPause()
         handler.removeCallbacks(pollRunnable)
+    }
+
+    override fun onDestroy() {
+        abandonAudioFocusSafely()
+        super.onDestroy()
     }
 
     private fun dp(v: Int): Int = (v * resources.displayMetrics.density).toInt()
@@ -206,8 +259,20 @@ class MainActivity : AppCompatActivity() {
         statusText = TextView(this).apply {
             text = "RC-505mkII · INITIALIZING"
             setTextColor(silkDim)
-            textSize = 10f
+            textSize = 9.5f
             typeface = Typeface.MONOSPACE
+            setOnClickListener {
+                if (engineReady) {
+                    requestAudioFocusSafely()
+                    val ok = NativeEngine.rebuildStreams()
+                    statusText.text = NativeEngine.getStatusLine()
+                    Toast.makeText(
+                        this@MainActivity,
+                        if (ok) "Audio streams rebuilt" else "Audio rebuild failed",
+                        Toast.LENGTH_SHORT
+                    ).show()
+                }
+            }
         }
         bpmCol.addView(bpmText)
         bpmCol.addView(statusText)
@@ -662,6 +727,15 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun updateTelemetry() {
+        statusTick++
+        if (statusTick >= 10) {
+            statusTick = 0
+            try {
+                val status = NativeEngine.getStatusLine()
+                if (status.isNotBlank()) statusText.text = status
+            } catch (_: Throwable) {
+            }
+        }
         val count = NativeEngine.pollTelemetry(telemetryBuf)
         if (count < 5) return
         val bpm = telemetryBuf[0]
