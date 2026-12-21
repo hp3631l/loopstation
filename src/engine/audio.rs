@@ -210,15 +210,34 @@ impl AudioSystem {
         self.tel_rx = tel_rx;
 
         // 1. Start output stream first so it consumes as soon as input begins producing
-        if let Some(out_name) = self.current_output_name.clone() {
-            let device = self
-                .find_output_device(&out_name)
-                .ok_or_else(|| format!("Output device not found: {out_name}"))?;
-            let supported = device
-                .default_output_config()
-                .map_err(|e| format!("Failed to get output config: {e}"))?;
-            let sample_format = supported.sample_format();
-            let config = build_low_latency_config(&supported, self.buffer_size_frames);
+        #[cfg(target_os = "android")]
+        let out_device = self.host.default_output_device();
+        #[cfg(not(target_os = "android"))]
+        let out_device = self
+            .current_output_name
+            .clone()
+            .and_then(|n| self.find_output_device(&n));
+
+        if let Some(device) = out_device {
+            #[cfg(target_os = "android")]
+            let (sample_format, config) = (
+                SampleFormat::F32,
+                StreamConfig {
+                    channels: 2,
+                    sample_rate: cpal::SampleRate(48000),
+                    buffer_size: BufferSize::Default,
+                },
+            );
+            #[cfg(not(target_os = "android"))]
+            let (sample_format, config) = {
+                let supported = device
+                    .default_output_config()
+                    .map_err(|e| format!("Failed to get output config: {e}"))?;
+                (
+                    supported.sample_format(),
+                    build_low_latency_config(&supported, self.buffer_size_frames),
+                )
+            };
             let channels = config.channels as usize;
             let sample_rate = config.sample_rate.0 as f32;
 
@@ -314,15 +333,34 @@ impl AudioSystem {
         }
 
         // 2. Start input stream
-        if let Some(in_name) = self.current_input_name.clone() {
-            let device = self
-                .find_input_device(&in_name)
-                .ok_or_else(|| format!("Input device not found: {in_name}"))?;
-            let supported = device
-                .default_input_config()
-                .map_err(|e| format!("Failed to get input config: {e}"))?;
-            let sample_format = supported.sample_format();
-            let config = build_low_latency_config(&supported, self.buffer_size_frames);
+        #[cfg(target_os = "android")]
+        let in_device = self.host.default_input_device();
+        #[cfg(not(target_os = "android"))]
+        let in_device = self
+            .current_input_name
+            .clone()
+            .and_then(|n| self.find_input_device(&n));
+
+        if let Some(device) = in_device {
+            #[cfg(target_os = "android")]
+            let (sample_format, config) = (
+                SampleFormat::F32,
+                StreamConfig {
+                    channels: 1,
+                    sample_rate: cpal::SampleRate(48000),
+                    buffer_size: BufferSize::Default,
+                },
+            );
+            #[cfg(not(target_os = "android"))]
+            let (sample_format, config) = {
+                let supported = device
+                    .default_input_config()
+                    .map_err(|e| format!("Failed to get input config: {e}"))?;
+                (
+                    supported.sample_format(),
+                    build_low_latency_config(&supported, self.buffer_size_frames),
+                )
+            };
             let channels = config.channels as usize;
             let err_fn = |err| eprintln!("Audio input error: {err}");
 

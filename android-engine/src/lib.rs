@@ -94,8 +94,7 @@ pub extern "system" fn Java_com_hp3631l_loopstation_NativeEngine_init(
     let _ = (&env, &context);
 
     let res = catch_unwind(AssertUnwindSafe(|| {
-        let mut audio = AudioSystem::new();
-        audio.set_buffer_size(512);
+        let audio = AudioSystem::new();
         let _ = STATE.set(Mutex::new(StateCell(AppState {
             audio,
             input_fx: FxSettings::default(),
