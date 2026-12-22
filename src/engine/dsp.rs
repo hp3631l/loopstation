@@ -6,6 +6,7 @@ pub struct FxSettings {
     pub gate_thresh: f32,    // 0.0 .. 0.15
     pub comp_amount: f32,    // 0.0 .. 1.0
     pub drive: f32,          // 0.0 .. 1.0
+    pub guitar_mix: f32,     // 0.0 .. 1.0 (electric guitar amp + cab sim)
     pub sub_mix: f32,        // 0.0 .. 1.0
     pub chorus_mix: f32,     // 0.0 .. 1.0
     pub filter_cutoff: f32,  // -1.0 (LPF) .. 0.0 (bypass) .. +1.0 (HPF)
@@ -22,6 +23,7 @@ impl Default for FxSettings {
             gate_thresh: 0.0,
             comp_amount: 0.0,
             drive: 0.0,
+            guitar_mix: 0.0,
             sub_mix: 0.0,
             chorus_mix: 0.0,
             filter_cutoff: 0.0,
@@ -357,6 +359,15 @@ pub struct StereoFxChain {
     chorus_phase: f32,
     // Compressor state
     comp_env: f32,
+    // Electric guitar amp + cabinet simulator state
+    gtr_hp_l: f32,
+    gtr_hp_r: f32,
+    gtr_hp_prev_l: f32,
+    gtr_hp_prev_r: f32,
+    gtr_cab1_l: f32,
+    gtr_cab1_r: f32,
+    gtr_cab2_l: f32,
+    gtr_cab2_r: f32,
     // One-pole filter state
     lp_l: f32,
     lp_r: f32,
@@ -392,6 +403,14 @@ impl StereoFxChain {
             chorus_write: 0,
             chorus_phase: 0.0,
             comp_env: 0.0,
+            gtr_hp_l: 0.0,
+            gtr_hp_r: 0.0,
+            gtr_hp_prev_l: 0.0,
+            gtr_hp_prev_r: 0.0,
+            gtr_cab1_l: 0.0,
+            gtr_cab1_r: 0.0,
+            gtr_cab2_l: 0.0,
+            gtr_cab2_r: 0.0,
             lp_l: 0.0,
             lp_r: 0.0,
             hp_l: 0.0,
@@ -426,6 +445,14 @@ impl StereoFxChain {
         self.chorus_l.fill(0.0);
         self.chorus_r.fill(0.0);
         self.comp_env = 0.0;
+        self.gtr_hp_l = 0.0;
+        self.gtr_hp_r = 0.0;
+        self.gtr_hp_prev_l = 0.0;
+        self.gtr_hp_prev_r = 0.0;
+        self.gtr_cab1_l = 0.0;
+        self.gtr_cab1_r = 0.0;
+        self.gtr_cab2_l = 0.0;
+        self.gtr_cab2_r = 0.0;
         self.lp_l = 0.0;
         self.lp_r = 0.0;
         self.hp_l = 0.0;
@@ -506,6 +533,47 @@ impl StereoFxChain {
             let wet_r = (r * amount).tanh() * norm;
             l = l * (1.0 - fx.drive) + wet_l * fx.drive;
             r = r * (1.0 - fx.drive) + wet_r * fx.drive;
+        }
+
+        // 1.6. Electric Guitar Amp + 12" Cab Sim (HPF -> asymmetric overdrive -> 2-pole cab LPF)
+        if fx.guitar_mix > 0.005 {
+            let mix = fx.guitar_mix.clamp(0.0, 1.0);
+            let sr = self.sample_rate;
+
+            // Tight input HPF (~130 Hz) to remove vocal rumble before clipping
+            let hp_rc = 1.0 / (2.0 * PI * 130.0);
+            let dt = 1.0 / sr;
+            let hp_alpha = (hp_rc / (hp_rc + dt)).clamp(0.01, 0.998);
+            let tight_l = hp_alpha * (self.gtr_hp_l + l - self.gtr_hp_prev_l);
+            let tight_r = hp_alpha * (self.gtr_hp_r + r - self.gtr_hp_prev_r);
+            self.gtr_hp_l = tight_l;
+            self.gtr_hp_r = tight_r;
+            self.gtr_hp_prev_l = l;
+            self.gtr_hp_prev_r = r;
+
+            // Asymmetric tube-like overdrive
+            let gain = 4.0 + mix * 18.0;
+            let bias = 0.12;
+            let norm = 1.0 / (gain * 0.5).tanh().max(0.2);
+            let drv_l = ((tight_l * gain + bias).tanh() - bias.tanh()) * norm * 0.85;
+            let drv_r = ((tight_r * gain + bias).tanh() - bias.tanh()) * norm * 0.85;
+
+            // 2-stage low-pass (~3.2 kHz) mimicking a 12" guitar speaker cabinet
+            let cab_alpha = (2.0 * PI * 3200.0 / sr).clamp(0.02, 0.85);
+            self.gtr_cab1_l += cab_alpha * (drv_l - self.gtr_cab1_l);
+            self.gtr_cab1_r += cab_alpha * (drv_r - self.gtr_cab1_r);
+            self.gtr_cab2_l += cab_alpha * (self.gtr_cab1_l - self.gtr_cab2_l);
+            self.gtr_cab2_r += cab_alpha * (self.gtr_cab1_r - self.gtr_cab2_r);
+
+            l = l * (1.0 - mix) + self.gtr_cab2_l * mix;
+            r = r * (1.0 - mix) + self.gtr_cab2_r * mix;
+        } else {
+            self.gtr_hp_prev_l = l;
+            self.gtr_hp_prev_r = r;
+            self.gtr_cab1_l = 0.0;
+            self.gtr_cab1_r = 0.0;
+            self.gtr_cab2_l = 0.0;
+            self.gtr_cab2_r = 0.0;
         }
 
         // 1.75. Stereo Chorus

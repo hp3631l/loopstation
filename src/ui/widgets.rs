@@ -158,29 +158,32 @@ pub fn draw_hw_pad(
         Color32::from_rgb(218, 222, 228)
     };
 
-    if !sublabel.is_empty() {
+    let stack_key = !sublabel.is_empty() && sublabel.len() > 2 && pad_rect.height() < 42.0;
+    let font_size = if pad_rect.height() >= 40.0 {
+        13.5
+    } else if stack_key {
+        10.5
+    } else if pad_rect.height() >= 28.0 {
+        11.0
+    } else {
+        9.5
+    };
+    if stack_key {
         painter.text(
             pad_rect.center() + Vec2::new(0.0, -5.5),
             egui::Align2::CENTER_CENTER,
             label,
-            egui::FontId::proportional(if pad_rect.height() >= 42.0 { 13.0 } else { 11.0 }),
+            egui::FontId::proportional(font_size),
             fg,
         );
         painter.text(
-            pad_rect.center() + Vec2::new(0.0, 8.0),
+            pad_rect.center() + Vec2::new(0.0, 6.5),
             egui::Align2::CENTER_CENTER,
             sublabel,
-            egui::FontId::monospace(9.0),
-            fg.gamma_multiply(0.65),
+            egui::FontId::monospace(8.0),
+            fg.gamma_multiply(0.62),
         );
     } else {
-        let font_size = if pad_rect.height() >= 40.0 {
-            13.0
-        } else if pad_rect.height() >= 28.0 {
-            11.0
-        } else {
-            9.5
-        };
         painter.text(
             pad_rect.center(),
             egui::Align2::CENTER_CENTER,
@@ -188,6 +191,15 @@ pub fn draw_hw_pad(
             egui::FontId::proportional(font_size),
             fg,
         );
+        if !sublabel.is_empty() {
+            painter.text(
+                Pos2::new(pad_rect.min.x + 6.0, pad_rect.min.y + 4.0),
+                egui::Align2::LEFT_TOP,
+                sublabel,
+                egui::FontId::monospace(if pad_rect.height() >= 40.0 { 9.5 } else { 8.5 }),
+                fg.gamma_multiply(0.58),
+            );
+        }
     }
 
     response

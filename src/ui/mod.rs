@@ -288,6 +288,15 @@ impl LoopstationApp {
         self.output_devices = self.audio.list_output_devices();
     }
 
+    fn key_short(&self, action: BindableAction) -> String {
+        self.keybinds
+            .iter()
+            .find(|kb| kb.action == action)
+            .and_then(|kb| kb.key)
+            .map(format_key)
+            .unwrap_or_default()
+    }
+
     fn trigger_action(&mut self, action: BindableAction) {
         match action {
             BindableAction::TrackRecDub(i) => {
@@ -432,6 +441,7 @@ impl LoopstationApp {
                         .inner_margin(egui::Margin::symmetric(12.0, 10.0))
                         .show(ui, |ui| {
                             ui.set_min_size(Vec2::new(left_w - 24.0, top_h - 20.0));
+                            let mut changed = false;
                             ui.horizontal(|ui| {
                                 let active = is_fx_active(&self.input_fx);
                                 draw_led_dot(ui, active, BOSS_RED, 12.0);
@@ -441,6 +451,19 @@ impl LoopstationApp {
                                         .size(10.5)
                                         .strong()
                                         .color(SILKSCREEN),
+                                );
+                                ui.add_space(10.0);
+                                changed |= draw_hw_fader(
+                                    ui,
+                                    "GTR",
+                                    &mut self.input_fx.guitar_mix,
+                                    0.0..=1.0,
+                                    0.0,
+                                    118.0,
+                                    BOSS_AMBER,
+                                    false,
+                                    |v| format!("{:.0}", v * 100.0),
+                                    "Electric guitar amp + 12\" cab sim (double-click to reset)",
                                 );
                                 ui.with_layout(
                                     egui::Layout::right_to_left(egui::Align::Center),
@@ -465,7 +488,6 @@ impl LoopstationApp {
                             });
                             ui.add_space(14.0);
 
-                            let mut changed = false;
                             let inner_w = left_w - 24.0;
                             let col_w = ((inner_w - 16.0) / 3.0).max(88.0);
                             egui::Grid::new("top_input_fx_grid")
@@ -719,10 +741,14 @@ impl LoopstationApp {
                             let sw_w = ((inner_w - sw_gap * 3.0) / 4.0).max(40.0);
                             ui.horizontal(|ui| {
                                 ui.spacing_mut().item_spacing.x = sw_gap;
+                                let tap_lbl = match self.key_short(BindableAction::TapTempo) {
+                                    k if k.is_empty() => "TAP".to_string(),
+                                    k => format!("TAP · {k}"),
+                                };
                                 if draw_hw_switch(
                                     ui,
                                     false,
-                                    "TAP",
+                                    &tap_lbl,
                                     SILKSCREEN,
                                     Vec2::new(sw_w, 20.0),
                                     true,
@@ -731,10 +757,14 @@ impl LoopstationApp {
                                 {
                                     self.trigger_action(BindableAction::TapTempo);
                                 }
+                                let met_lbl = match self.key_short(BindableAction::ToggleMetronome) {
+                                    k if k.is_empty() => "MET".to_string(),
+                                    k => format!("MET · {k}"),
+                                };
                                 if draw_hw_switch(
                                     ui,
                                     self.metronome_enabled,
-                                    "MET",
+                                    &met_lbl,
                                     BOSS_GREEN,
                                     Vec2::new(sw_w, 20.0),
                                     true,
@@ -785,11 +815,12 @@ impl LoopstationApp {
                             let tr_w = ((inner_w - sw_gap * 2.0) / 3.0).max(52.0);
                             ui.horizontal(|ui| {
                                 ui.spacing_mut().item_spacing.x = sw_gap;
+                                let start_key = self.key_short(BindableAction::StartAll);
                                 if draw_hw_pad(
                                     ui,
                                     "START",
-                                    "",
-                                    Vec2::new(tr_w, 26.0),
+                                    &start_key,
+                                    Vec2::new(tr_w, 32.0),
                                     Color32::from_rgb(20, 48, 30),
                                     BOSS_GREEN,
                                     false,
@@ -799,11 +830,12 @@ impl LoopstationApp {
                                 {
                                     self.trigger_action(BindableAction::StartAll);
                                 }
+                                let stop_all_key = self.key_short(BindableAction::StopAll);
                                 if draw_hw_pad(
                                     ui,
                                     "STOP",
-                                    "",
-                                    Vec2::new(tr_w, 26.0),
+                                    &stop_all_key,
+                                    Vec2::new(tr_w, 32.0),
                                     Color32::from_rgb(56, 20, 22),
                                     BOSS_RED,
                                     false,
@@ -813,11 +845,12 @@ impl LoopstationApp {
                                 {
                                     self.trigger_action(BindableAction::StopAll);
                                 }
+                                let clr_all_key = self.key_short(BindableAction::ClearAll);
                                 if draw_hw_pad(
                                     ui,
                                     "CLEAR",
-                                    "",
-                                    Vec2::new(tr_w, 26.0),
+                                    &clr_all_key,
+                                    Vec2::new(tr_w, 32.0),
                                     Color32::from_rgb(30, 32, 36),
                                     SILKSCREEN,
                                     false,
@@ -876,12 +909,17 @@ impl LoopstationApp {
                                 ui.with_layout(
                                     egui::Layout::right_to_left(egui::Align::Center),
                                     |ui| {
+                                        let mon_base = if self.monitor_enabled { "MON ON" } else { "MON" };
+                                        let mon_lbl = match self.key_short(BindableAction::ToggleMonitor) {
+                                            k if k.is_empty() => mon_base.to_string(),
+                                            k => format!("{mon_base} · {k}"),
+                                        };
                                         if draw_hw_switch(
                                             ui,
                                             self.monitor_enabled,
-                                            if self.monitor_enabled { "MON ON" } else { "MON" },
+                                            &mon_lbl,
                                             BOSS_AMBER,
-                                            Vec2::new(56.0, 17.0),
+                                            Vec2::new(72.0, 17.0),
                                             true,
                                         )
                                         .clicked()
@@ -978,7 +1016,7 @@ impl LoopstationApp {
                                     .width(buf_w)
                                     .selected_text(format!("{cur_buf}"))
                                     .show_ui(ui, |ui| {
-                                        for sz in [64_u32, 128, 256, 512] {
+                                        for sz in [256_u32, 512] {
                                             if ui
                                                 .selectable_label(
                                                     cur_buf == sz,
@@ -1271,6 +1309,7 @@ impl LoopstationApp {
                                     }
                                     TrackState::Stopped => ("PLAY", Color32::from_rgb(42, 46, 52), BOSS_GREEN, false),
                                 };
+                                let rec_key = self.key_short(BindableAction::TrackRecDub(i));
                                 if draw_hw_pad(
                                     ui,
                                     if t.one_shot && t.state != TrackState::Empty {
@@ -1278,7 +1317,7 @@ impl LoopstationApp {
                                     } else {
                                         rec_lbl
                                     },
-                                    "",
+                                    &rec_key,
                                     Vec2::new(ctrl_w, rec_h),
                                     rec_fill,
                                     rec_accent,
@@ -1297,12 +1336,14 @@ impl LoopstationApp {
                                 let gap = 6.0;
                                 let half_w = ((ctrl_w - gap) * 0.5).max(40.0);
                                 let has_audio = t.state != TrackState::Empty;
+                                let stop_key = self.key_short(BindableAction::TrackStop(i));
+                                let os_key = self.key_short(BindableAction::TrackOneShot(i));
                                 ui.horizontal(|ui| {
                                     ui.spacing_mut().item_spacing.x = gap;
                                     if draw_hw_pad(
                                         ui,
                                         "STOP",
-                                        "",
+                                        &stop_key,
                                         Vec2::new(half_w, sub_pad_h),
                                         Color32::from_rgb(38, 40, 46),
                                         SILKSCREEN,
@@ -1318,7 +1359,7 @@ impl LoopstationApp {
                                     if draw_hw_pad(
                                         ui,
                                         "1-SHOT",
-                                        "",
+                                        &os_key,
                                         Vec2::new(half_w, sub_pad_h),
                                         Color32::from_rgb(46, 30, 32),
                                         BOSS_RED,
@@ -1338,12 +1379,20 @@ impl LoopstationApp {
                                 ui.add_space(8.0);
 
                                 let tw = ((ctrl_w - gap * 2.0) / 3.0).max(30.0);
+                                let undo_lbl = match self.key_short(BindableAction::TrackUndo(i)) {
+                                    k if k.is_empty() => format!("U{}", t.undo_depth),
+                                    k => format!("U{}·{k}", t.undo_depth),
+                                };
+                                let clr_lbl = match self.key_short(BindableAction::TrackClear(i)) {
+                                    k if k.is_empty() => "CLR".to_string(),
+                                    k => format!("CLR·{k}"),
+                                };
                                 ui.horizontal(|ui| {
                                     ui.spacing_mut().item_spacing.x = gap;
                                     if draw_hw_switch(
                                         ui,
                                         false,
-                                        &format!("U{}", t.undo_depth),
+                                        &undo_lbl,
                                         SILKSCREEN,
                                         Vec2::new(tw, sw_h),
                                         t.undo_depth > 0,
@@ -1371,7 +1420,7 @@ impl LoopstationApp {
                                     if draw_hw_switch(
                                         ui,
                                         false,
-                                        "CLR",
+                                        &clr_lbl,
                                         BOSS_RED,
                                         Vec2::new(tw, sw_h),
                                         has_audio,
@@ -1386,12 +1435,36 @@ impl LoopstationApp {
 
                                 ui.add_space(5.0);
 
+                                let rev_lbl = if is_focused {
+                                    match self.key_short(BindableAction::ToggleFocusedReverse) {
+                                        k if k.is_empty() => "REV".to_string(),
+                                        k => format!("REV·{k}"),
+                                    }
+                                } else {
+                                    "REV".to_string()
+                                };
+                                let os_mode_lbl = if is_focused {
+                                    match self.key_short(BindableAction::ToggleFocusedOneShot) {
+                                        k if k.is_empty() => "1-S".to_string(),
+                                        k => format!("1-S·{k}"),
+                                    }
+                                } else {
+                                    "1-S".to_string()
+                                };
+                                let sync_lbl = if is_focused {
+                                    match self.key_short(BindableAction::ToggleFocusedSync) {
+                                        k if k.is_empty() => "SYNC".to_string(),
+                                        k => format!("SYNC·{k}"),
+                                    }
+                                } else {
+                                    "SYNC".to_string()
+                                };
                                 ui.horizontal(|ui| {
                                     ui.spacing_mut().item_spacing.x = gap;
                                     if draw_hw_switch(
                                         ui,
                                         t.reverse,
-                                        "REV",
+                                        &rev_lbl,
                                         BOSS_AMBER,
                                         Vec2::new(tw, sw_h),
                                         true,
@@ -1404,7 +1477,7 @@ impl LoopstationApp {
                                     if draw_hw_switch(
                                         ui,
                                         t.one_shot,
-                                        "1-S",
+                                        &os_mode_lbl,
                                         BOSS_RED,
                                         Vec2::new(tw, sw_h),
                                         true,
@@ -1418,7 +1491,7 @@ impl LoopstationApp {
                                     if draw_hw_switch(
                                         ui,
                                         t.loop_sync,
-                                        "SYNC",
+                                        &sync_lbl,
                                         SILKSCREEN,
                                         Vec2::new(tw, sw_h),
                                         true,
@@ -1707,6 +1780,7 @@ fn is_fx_active(fx: &FxSettings) -> bool {
         || (fx.sub_mix - d.sub_mix).abs() > 0.005
         || (fx.comp_amount - d.comp_amount).abs() > 0.01
         || (fx.drive - d.drive).abs() > 0.01
+        || (fx.guitar_mix - d.guitar_mix).abs() > 0.005
         || (fx.chorus_mix - d.chorus_mix).abs() > 0.005
         || (fx.filter_cutoff - d.filter_cutoff).abs() > 0.02
         || (fx.delay_mix - d.delay_mix).abs() > 0.005

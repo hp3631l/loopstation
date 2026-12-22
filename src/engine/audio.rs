@@ -41,7 +41,7 @@ impl AudioSystem {
             output_stream: None,
             current_input_name: None,
             current_output_name: None,
-            buffer_size_frames: 128,
+            buffer_size_frames: 256,
             last_error: None,
         };
 
@@ -67,7 +67,7 @@ impl AudioSystem {
     }
 
     pub fn set_buffer_size(&mut self, frames: u32) {
-        self.buffer_size_frames = frames.clamp(64, 1024);
+        self.buffer_size_frames = if frames >= 384 { 512 } else { 256 };
         if let Err(e) = self.rebuild_streams() {
             self.last_error = Some(e);
         }
