@@ -3,8 +3,11 @@ pub mod widgets;
 use eframe::egui::{self, Color32, Key, RichText, Rounding, Stroke, Vec2};
 use std::time::Instant;
 
+use crate::config::{load_config, save_config, SavedConfig};
 use crate::engine::audio::{AudioDeviceInfo, AudioSystem};
-use crate::engine::dsp::FxSettings;
+use crate::engine::fx_rack::{
+    FxRackConfig, FxTarget, FxTriggerMode, FxType, FX_BANKS, FX_SLOTS_PER_BANK,
+};
 use crate::engine::track::{LoopTrack, TrackState};
 use crate::engine::{EngineCommand, EngineTelemetry, PlayMode, TrackCmd, INITIAL_TRACKS};
 use widgets::{
@@ -16,15 +19,29 @@ use widgets::{
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum BindableAction {
     TrackRecDub(usize),
-    TrackOneShot(usize),
     TrackStop(usize),
-    TrackUndo(usize),
-    TrackClear(usize),
+    TrackOneShot(usize),
+    // Focused track actions (hands-free without scattering 30 keys)
     PrevTrack,
     NextTrack,
+    FocusedUndo,
+    FocusedRedo,
+    FocusedOneShot,
+    FocusedClear,
     ToggleFocusedOneShot,
     ToggleFocusedReverse,
     ToggleFocusedSync,
+    ToggleFocusedFxSend,
+    // Input FX rack (A-D + banks)
+    InputFxSlot(usize),
+    InputFxBank(usize),
+    InputFxNextBank,
+    // Shared Track FX rack (A-D + banks)
+    TrackFxSlot(usize),
+    TrackFxBank(usize),
+    TrackFxNextBank,
+    // Global transport & I/O
+    StartStopAll,
     StopAll,
     StartAll,
     ClearAll,
@@ -36,18 +53,30 @@ pub enum BindableAction {
 impl BindableAction {
     fn label(&self) -> String {
         match self {
-            BindableAction::TrackRecDub(i) => format!("Track {} Rec / Play / Dub / MPC Hit", i + 1),
-            BindableAction::TrackOneShot(i) => format!("Track {} One-Shot Trigger", i + 1),
+            BindableAction::TrackRecDub(i) => format!("Track {} Rec / Play / Dub", i + 1),
             BindableAction::TrackStop(i) => format!("Track {} Stop", i + 1),
-            BindableAction::TrackUndo(i) => format!("Track {} Undo", i + 1),
-            BindableAction::TrackClear(i) => format!("Track {} Clear", i + 1),
+            BindableAction::TrackOneShot(i) => format!("Track {} One-Shot Trigger", i + 1),
             BindableAction::PrevTrack => "Focus Previous Track".to_string(),
             BindableAction::NextTrack => "Focus Next Track".to_string(),
-            BindableAction::ToggleFocusedOneShot => {
-                "Toggle 1-SHOT (MPC) on Focused Track".to_string()
+            BindableAction::FocusedUndo => "Focused Track: Undo".to_string(),
+            BindableAction::FocusedRedo => "Focused Track: Redo".to_string(),
+            BindableAction::FocusedOneShot => "Focused Track: One-Shot Hit".to_string(),
+            BindableAction::FocusedClear => "Focused Track: Clear".to_string(),
+            BindableAction::ToggleFocusedOneShot => "Focused Track: Toggle 1-SHOT Mode".to_string(),
+            BindableAction::ToggleFocusedReverse => "Focused Track: Toggle REV".to_string(),
+            BindableAction::ToggleFocusedSync => "Focused Track: Toggle SYNC".to_string(),
+            BindableAction::ToggleFocusedFxSend => "Focused Track: Toggle FX Send".to_string(),
+            BindableAction::InputFxSlot(s) => {
+                format!("Input FX Slot {} (Tap/Hold)", slot_letter(*s))
             }
-            BindableAction::ToggleFocusedReverse => "Toggle REV on Focused Track".to_string(),
-            BindableAction::ToggleFocusedSync => "Toggle SYNC on Focused Track".to_string(),
+            BindableAction::InputFxBank(b) => format!("Input FX Bank {}", b + 1),
+            BindableAction::InputFxNextBank => "Input FX Next Bank".to_string(),
+            BindableAction::TrackFxSlot(s) => {
+                format!("Track FX Slot {} (Tap/Hold)", slot_letter(*s))
+            }
+            BindableAction::TrackFxBank(b) => format!("Track FX Bank {}", b + 1),
+            BindableAction::TrackFxNextBank => "Track FX Next Bank".to_string(),
+            BindableAction::StartStopAll => "Start / Stop All Tracks".to_string(),
             BindableAction::StopAll => "Stop All Tracks".to_string(),
             BindableAction::StartAll => "Start All Tracks".to_string(),
             BindableAction::ClearAll => "Clear All Tracks".to_string(),
@@ -56,12 +85,190 @@ impl BindableAction {
             BindableAction::ToggleMonitor => "Toggle Mic Monitor".to_string(),
         }
     }
+
+    fn code(&self) -> String {
+        match self {
+            BindableAction::TrackRecDub(i) => format!("trk_rec_{i}"),
+            BindableAction::TrackStop(i) => format!("trk_stop_{i}"),
+            BindableAction::TrackOneShot(i) => format!("trk_os_{i}"),
+            BindableAction::PrevTrack => "prev_trk".into(),
+            BindableAction::NextTrack => "next_trk".into(),
+            BindableAction::FocusedUndo => "foc_undo".into(),
+            BindableAction::FocusedRedo => "foc_redo".into(),
+            BindableAction::FocusedOneShot => "foc_os".into(),
+            BindableAction::FocusedClear => "foc_clr".into(),
+            BindableAction::ToggleFocusedOneShot => "foc_tgl_os".into(),
+            BindableAction::ToggleFocusedReverse => "foc_tgl_rev".into(),
+            BindableAction::ToggleFocusedSync => "foc_tgl_sync".into(),
+            BindableAction::ToggleFocusedFxSend => "foc_tgl_fx".into(),
+            BindableAction::InputFxSlot(s) => format!("ifx_s{s}"),
+            BindableAction::InputFxBank(b) => format!("ifx_b{b}"),
+            BindableAction::InputFxNextBank => "ifx_next".into(),
+            BindableAction::TrackFxSlot(s) => format!("tfx_s{s}"),
+            BindableAction::TrackFxBank(b) => format!("tfx_b{b}"),
+            BindableAction::TrackFxNextBank => "tfx_next".into(),
+            BindableAction::StartStopAll => "start_stop_all".into(),
+            BindableAction::StopAll => "stop_all".into(),
+            BindableAction::StartAll => "start_all".into(),
+            BindableAction::ClearAll => "clear_all".into(),
+            BindableAction::ToggleMetronome => "toggle_met".into(),
+            BindableAction::TapTempo => "tap_tempo".into(),
+            BindableAction::ToggleMonitor => "toggle_mon".into(),
+        }
+    }
 }
 
 #[derive(Clone, Debug)]
 struct Keybind {
     action: BindableAction,
     key: Option<Key>,
+}
+
+fn slot_letter(idx: usize) -> &'static str {
+    match idx {
+        0 => "A",
+        1 => "B",
+        2 => "C",
+        _ => "D",
+    }
+}
+
+fn default_keybinds() -> Vec<Keybind> {
+    let mut kb = Vec::new();
+    let rec_keys = [Key::Num1, Key::Num2, Key::Num3, Key::Num4, Key::Num5];
+    let stop_keys = [Key::Q, Key::W, Key::E, Key::R, Key::T];
+    for i in 0..INITIAL_TRACKS {
+        kb.push(Keybind {
+            action: BindableAction::TrackRecDub(i),
+            key: Some(rec_keys[i]),
+        });
+        kb.push(Keybind {
+            action: BindableAction::TrackStop(i),
+            key: Some(stop_keys[i]),
+        });
+        kb.push(Keybind {
+            action: BindableAction::TrackOneShot(i),
+            key: None,
+        });
+    }
+
+    // Focused track controls
+    kb.extend([
+        Keybind {
+            action: BindableAction::PrevTrack,
+            key: Some(Key::ArrowLeft),
+        },
+        Keybind {
+            action: BindableAction::NextTrack,
+            key: Some(Key::ArrowRight),
+        },
+        Keybind {
+            action: BindableAction::FocusedUndo,
+            key: Some(Key::U),
+        },
+        Keybind {
+            action: BindableAction::FocusedRedo,
+            key: Some(Key::I),
+        },
+        Keybind {
+            action: BindableAction::FocusedOneShot,
+            key: Some(Key::O),
+        },
+        Keybind {
+            action: BindableAction::FocusedClear,
+            key: Some(Key::Backspace),
+        },
+        Keybind {
+            action: BindableAction::ToggleFocusedReverse,
+            key: Some(Key::P),
+        },
+        Keybind {
+            action: BindableAction::ToggleFocusedOneShot,
+            key: Some(Key::K),
+        },
+        Keybind {
+            action: BindableAction::ToggleFocusedSync,
+            key: Some(Key::L),
+        },
+        Keybind {
+            action: BindableAction::ToggleFocusedFxSend,
+            key: Some(Key::N),
+        },
+    ]);
+
+    // Input FX rack: A/S/D/F slots + F1-F4 banks
+    let ifx_keys = [Key::A, Key::S, Key::D, Key::F];
+    let ifx_banks = [Key::F1, Key::F2, Key::F3, Key::F4];
+    for s in 0..FX_SLOTS_PER_BANK {
+        kb.push(Keybind {
+            action: BindableAction::InputFxSlot(s),
+            key: Some(ifx_keys[s]),
+        });
+    }
+    for b in 0..FX_BANKS {
+        kb.push(Keybind {
+            action: BindableAction::InputFxBank(b),
+            key: Some(ifx_banks[b]),
+        });
+    }
+    kb.push(Keybind {
+        action: BindableAction::InputFxNextBank,
+        key: Some(Key::Tab),
+    });
+
+    // Track FX rack: Z/X/C/V slots + F5-F8 banks
+    let tfx_keys = [Key::Z, Key::X, Key::C, Key::V];
+    let tfx_banks = [Key::F5, Key::F6, Key::F7, Key::F8];
+    for s in 0..FX_SLOTS_PER_BANK {
+        kb.push(Keybind {
+            action: BindableAction::TrackFxSlot(s),
+            key: Some(tfx_keys[s]),
+        });
+    }
+    for b in 0..FX_BANKS {
+        kb.push(Keybind {
+            action: BindableAction::TrackFxBank(b),
+            key: Some(tfx_banks[b]),
+        });
+    }
+    kb.push(Keybind {
+        action: BindableAction::TrackFxNextBank,
+        key: None,
+    });
+
+    // Global transport & I/O
+    kb.extend([
+        Keybind {
+            action: BindableAction::StartStopAll,
+            key: Some(Key::Space),
+        },
+        Keybind {
+            action: BindableAction::StartAll,
+            key: Some(Key::Enter),
+        },
+        Keybind {
+            action: BindableAction::StopAll,
+            key: None,
+        },
+        Keybind {
+            action: BindableAction::ClearAll,
+            key: Some(Key::Delete),
+        },
+        Keybind {
+            action: BindableAction::ToggleMetronome,
+            key: Some(Key::M),
+        },
+        Keybind {
+            action: BindableAction::TapTempo,
+            key: Some(Key::B),
+        },
+        Keybind {
+            action: BindableAction::ToggleMonitor,
+            key: Some(Key::G),
+        },
+    ]);
+
+    kb
 }
 
 pub struct LoopstationApp {
@@ -81,12 +288,15 @@ pub struct LoopstationApp {
     input_gain: f32,
     monitor_enabled: bool,
     master_volume: f32,
-    input_fx: FxSettings,
+
+    // RC-505mkII style A-D x 4 banks racks
+    input_fx_rack: FxRackConfig,
+    track_fx_rack: FxRackConfig,
+    editing_fx: Option<(FxTarget, usize)>, // (target, slot index 0..4)
 
     track_volumes: Vec<f32>,
     track_pans: Vec<f32>,
-    track_fx: Vec<FxSettings>,
-    track_fx_open: Vec<bool>,
+    track_fx_send: Vec<bool>,
 
     // Keybinds
     keybinds: Vec<Keybind>,
@@ -101,82 +311,25 @@ impl LoopstationApp {
     pub fn new(cc: &eframe::CreationContext<'_>) -> Self {
         configure_hardware_theme(&cc.egui_ctx);
 
-        let audio = AudioSystem::new();
+        let saved = load_config();
+        let mut audio = AudioSystem::new();
+        if saved.buffer_size_frames == 512 {
+            audio.set_buffer_size(512);
+        }
         let input_devices = audio.list_input_devices();
         let output_devices = audio.list_output_devices();
 
-        let mut keybinds = Vec::new();
-        let rec_keys = [Key::Num1, Key::Num2, Key::Num3, Key::Num4, Key::Num5];
-        let oneshot_keys = [Key::Num6, Key::Num7, Key::Num8, Key::Num9, Key::Num0];
-        let stop_keys = [Key::Q, Key::W, Key::E, Key::R, Key::T];
-        let undo_keys = [Key::A, Key::S, Key::D, Key::F, Key::G];
-        let clear_keys = [Key::Z, Key::X, Key::C, Key::V, Key::N];
-        for i in 0..INITIAL_TRACKS {
-            keybinds.push(Keybind {
-                action: BindableAction::TrackRecDub(i),
-                key: Some(rec_keys[i]),
-            });
-            keybinds.push(Keybind {
-                action: BindableAction::TrackOneShot(i),
-                key: Some(oneshot_keys[i]),
-            });
-            keybinds.push(Keybind {
-                action: BindableAction::TrackStop(i),
-                key: Some(stop_keys[i]),
-            });
-            keybinds.push(Keybind {
-                action: BindableAction::TrackUndo(i),
-                key: Some(undo_keys[i]),
-            });
-            keybinds.push(Keybind {
-                action: BindableAction::TrackClear(i),
-                key: Some(clear_keys[i]),
-            });
+        let mut keybinds = default_keybinds();
+        for (action_code, key_opt) in &saved.keybinds {
+            if let Some(kb) = keybinds.iter_mut().find(|k| k.action.code() == *action_code) {
+                kb.key = key_opt.as_deref().and_then(parse_key);
+            }
         }
-        keybinds.push(Keybind {
-            action: BindableAction::PrevTrack,
-            key: Some(Key::ArrowLeft),
-        });
-        keybinds.push(Keybind {
-            action: BindableAction::NextTrack,
-            key: Some(Key::ArrowRight),
-        });
-        keybinds.push(Keybind {
-            action: BindableAction::ToggleFocusedOneShot,
-            key: Some(Key::O),
-        });
-        keybinds.push(Keybind {
-            action: BindableAction::ToggleFocusedReverse,
-            key: Some(Key::P),
-        });
-        keybinds.push(Keybind {
-            action: BindableAction::ToggleFocusedSync,
-            key: Some(Key::L),
-        });
-        keybinds.push(Keybind {
-            action: BindableAction::StopAll,
-            key: Some(Key::Space),
-        });
-        keybinds.push(Keybind {
-            action: BindableAction::StartAll,
-            key: Some(Key::Enter),
-        });
-        keybinds.push(Keybind {
-            action: BindableAction::ClearAll,
-            key: Some(Key::Backspace),
-        });
-        keybinds.push(Keybind {
-            action: BindableAction::ToggleMetronome,
-            key: Some(Key::M),
-        });
-        keybinds.push(Keybind {
-            action: BindableAction::TapTempo,
-            key: Some(Key::B),
-        });
-        keybinds.push(Keybind {
-            action: BindableAction::ToggleMonitor,
-            key: Some(Key::I),
-        });
+
+        let input_fx_rack = saved.input_fx;
+        let track_fx_rack = saved.track_fx;
+        audio.send_command(EngineCommand::SetInputFxRack(Box::new(input_fx_rack)));
+        audio.send_command(EngineCommand::SetTrackFxRack(Box::new(track_fx_rack)));
 
         Self {
             audio,
@@ -193,16 +346,31 @@ impl LoopstationApp {
             input_gain: 1.0,
             monitor_enabled: false,
             master_volume: 0.9,
-            input_fx: FxSettings::default(),
+            input_fx_rack,
+            track_fx_rack,
+            editing_fx: None,
             track_volumes: vec![0.85; INITIAL_TRACKS],
             track_pans: vec![0.0; INITIAL_TRACKS],
-            track_fx: vec![FxSettings::default(); INITIAL_TRACKS],
-            track_fx_open: vec![false; INITIAL_TRACKS],
+            track_fx_send: vec![true; INITIAL_TRACKS],
             keybinds,
             show_keybinds: false,
             rebinding_idx: None,
             save_status: None,
         }
+    }
+
+    fn persist_config(&self) {
+        let cfg = SavedConfig {
+            buffer_size_frames: self.audio.buffer_size_frames,
+            input_fx: self.input_fx_rack,
+            track_fx: self.track_fx_rack,
+            keybinds: self
+                .keybinds
+                .iter()
+                .map(|kb| (kb.action.code(), kb.key.map(key_code)))
+                .collect(),
+        };
+        save_config(&cfg);
     }
 
     fn num_tracks(&self) -> usize {
@@ -215,15 +383,10 @@ impl LoopstationApp {
         self.audio.send_command(EngineCommand::AddTrack(track));
         self.track_volumes.push(0.85);
         self.track_pans.push(0.0);
-        self.track_fx.push(FxSettings::default());
-        self.track_fx_open.push(false);
+        self.track_fx_send.push(true);
         self.keybinds.extend([
             Keybind {
                 action: BindableAction::TrackRecDub(idx),
-                key: None,
-            },
-            Keybind {
-                action: BindableAction::TrackOneShot(idx),
                 key: None,
             },
             Keybind {
@@ -231,11 +394,7 @@ impl LoopstationApp {
                 key: None,
             },
             Keybind {
-                action: BindableAction::TrackUndo(idx),
-                key: None,
-            },
-            Keybind {
-                action: BindableAction::TrackClear(idx),
+                action: BindableAction::TrackOneShot(idx),
                 key: None,
             },
         ]);
@@ -249,8 +408,7 @@ impl LoopstationApp {
         self.audio.send_command(EngineCommand::RemoveTrack(idx));
         self.track_volumes.remove(idx);
         self.track_pans.remove(idx);
-        self.track_fx.remove(idx);
-        self.track_fx_open.remove(idx);
+        self.track_fx_send.remove(idx);
 
         self.keybinds.retain(|kb| {
             !matches!(
@@ -258,8 +416,6 @@ impl LoopstationApp {
                 BindableAction::TrackRecDub(i)
                     | BindableAction::TrackOneShot(i)
                     | BindableAction::TrackStop(i)
-                    | BindableAction::TrackUndo(i)
-                    | BindableAction::TrackClear(i)
                     if i == idx
             )
         });
@@ -267,9 +423,7 @@ impl LoopstationApp {
             match &mut kb.action {
                 BindableAction::TrackRecDub(i)
                 | BindableAction::TrackOneShot(i)
-                | BindableAction::TrackStop(i)
-                | BindableAction::TrackUndo(i)
-                | BindableAction::TrackClear(i) => {
+                | BindableAction::TrackStop(i) => {
                     if *i > idx {
                         *i -= 1;
                     }
@@ -297,6 +451,57 @@ impl LoopstationApp {
             .unwrap_or_default()
     }
 
+    fn rack_mut(&mut self, target: FxTarget) -> &mut FxRackConfig {
+        match target {
+            FxTarget::Input => &mut self.input_fx_rack,
+            FxTarget::Track => &mut self.track_fx_rack,
+        }
+    }
+
+    fn rack(&self, target: FxTarget) -> &FxRackConfig {
+        match target {
+            FxTarget::Input => &self.input_fx_rack,
+            FxTarget::Track => &self.track_fx_rack,
+        }
+    }
+
+    fn sync_rack(&mut self, target: FxTarget) {
+        match target {
+            FxTarget::Input => {
+                self.audio
+                    .send_command(EngineCommand::SetInputFxRack(Box::new(self.input_fx_rack)));
+            }
+            FxTarget::Track => {
+                self.audio
+                    .send_command(EngineCommand::SetTrackFxRack(Box::new(self.track_fx_rack)));
+            }
+        }
+        self.persist_config();
+    }
+
+    fn set_fx_bank(&mut self, target: FxTarget, bank: usize) {
+        let bank = bank.min(FX_BANKS - 1);
+        self.rack_mut(target).active_bank = bank;
+        self.audio
+            .send_command(EngineCommand::SetFxActiveBank { target, bank });
+        self.persist_config();
+    }
+
+    fn set_fx_slot_enabled(&mut self, target: FxTarget, slot: usize, enabled: bool) {
+        let bank = self.rack(target).active_bank;
+        let slot_cfg = &mut self.rack_mut(target).banks[bank].slots[slot];
+        if slot_cfg.fx_type == FxType::Bypass {
+            return;
+        }
+        slot_cfg.enabled = enabled;
+        self.audio.send_command(EngineCommand::SetFxSlotEnabled {
+            target,
+            bank,
+            slot,
+            enabled,
+        });
+    }
+
     fn trigger_action(&mut self, action: BindableAction) {
         match action {
             BindableAction::TrackRecDub(i) => {
@@ -314,16 +519,6 @@ impl LoopstationApp {
                 self.audio
                     .send_command(EngineCommand::TrackAction(i, TrackCmd::Stop));
             }
-            BindableAction::TrackUndo(i) => {
-                self.focused_track = i;
-                self.audio
-                    .send_command(EngineCommand::TrackAction(i, TrackCmd::Undo));
-            }
-            BindableAction::TrackClear(i) => {
-                self.focused_track = i;
-                self.audio
-                    .send_command(EngineCommand::TrackAction(i, TrackCmd::Clear));
-            }
             BindableAction::PrevTrack => {
                 let n = self.num_tracks();
                 self.focused_track = (self.focused_track + n - 1) % n;
@@ -331,6 +526,26 @@ impl LoopstationApp {
             BindableAction::NextTrack => {
                 let n = self.num_tracks();
                 self.focused_track = (self.focused_track + 1) % n;
+            }
+            BindableAction::FocusedUndo => {
+                let i = self.focused_track;
+                self.audio
+                    .send_command(EngineCommand::TrackAction(i, TrackCmd::Undo));
+            }
+            BindableAction::FocusedRedo => {
+                let i = self.focused_track;
+                self.audio
+                    .send_command(EngineCommand::TrackAction(i, TrackCmd::Redo));
+            }
+            BindableAction::FocusedOneShot => {
+                let i = self.focused_track;
+                self.audio
+                    .send_command(EngineCommand::TrackAction(i, TrackCmd::TriggerOneShot));
+            }
+            BindableAction::FocusedClear => {
+                let i = self.focused_track;
+                self.audio
+                    .send_command(EngineCommand::TrackAction(i, TrackCmd::Clear));
             }
             BindableAction::ToggleFocusedOneShot => {
                 let i = self.focused_track;
@@ -351,6 +566,54 @@ impl LoopstationApp {
                 if let Some(t) = self.telemetry.tracks.get(i) {
                     self.audio
                         .send_command(EngineCommand::SetTrackLoopSync(i, !t.loop_sync));
+                }
+            }
+            BindableAction::ToggleFocusedFxSend => {
+                let i = self.focused_track;
+                if i < self.track_fx_send.len() {
+                    let next = !self.track_fx_send[i];
+                    self.track_fx_send[i] = next;
+                    self.audio
+                        .send_command(EngineCommand::SetTrackFxSend(i, next));
+                }
+            }
+            BindableAction::InputFxSlot(s) => {
+                let bank = self.input_fx_rack.active_bank;
+                let slot = self.input_fx_rack.banks[bank].slots[s];
+                match slot.trigger {
+                    FxTriggerMode::Toggle => self.set_fx_slot_enabled(FxTarget::Input, s, !slot.enabled),
+                    FxTriggerMode::Momentary => self.set_fx_slot_enabled(FxTarget::Input, s, true),
+                }
+            }
+            BindableAction::InputFxBank(b) => self.set_fx_bank(FxTarget::Input, b),
+            BindableAction::InputFxNextBank => {
+                let next = (self.input_fx_rack.active_bank + 1) % FX_BANKS;
+                self.set_fx_bank(FxTarget::Input, next);
+            }
+            BindableAction::TrackFxSlot(s) => {
+                let bank = self.track_fx_rack.active_bank;
+                let slot = self.track_fx_rack.banks[bank].slots[s];
+                match slot.trigger {
+                    FxTriggerMode::Toggle => self.set_fx_slot_enabled(FxTarget::Track, s, !slot.enabled),
+                    FxTriggerMode::Momentary => self.set_fx_slot_enabled(FxTarget::Track, s, true),
+                }
+            }
+            BindableAction::TrackFxBank(b) => self.set_fx_bank(FxTarget::Track, b),
+            BindableAction::TrackFxNextBank => {
+                let next = (self.track_fx_rack.active_bank + 1) % FX_BANKS;
+                self.set_fx_bank(FxTarget::Track, next);
+            }
+            BindableAction::StartStopAll => {
+                let any_active = self.telemetry.tracks.iter().any(|t| {
+                    matches!(
+                        t.state,
+                        TrackState::Playing | TrackState::Overdubbing | TrackState::Recording
+                    )
+                });
+                if any_active {
+                    self.audio.send_command(EngineCommand::StopAll);
+                } else {
+                    self.audio.send_command(EngineCommand::StartAll);
                 }
             }
             BindableAction::StopAll => {
@@ -388,7 +651,10 @@ impl LoopstationApp {
             let pressed = ctx.input(|i| {
                 i.events.iter().find_map(|ev| {
                     if let egui::Event::Key {
-                        key, pressed: true, ..
+                        key,
+                        pressed: true,
+                        repeat: false,
+                        ..
                     } = ev
                     {
                         Some(*key)
@@ -400,220 +666,421 @@ impl LoopstationApp {
             if let Some(key) = pressed {
                 if key != Key::Escape {
                     self.keybinds[rebind_i].key = Some(key);
+                    self.persist_config();
                 }
                 self.rebinding_idx = None;
             }
             return;
         }
 
-        let mut triggered = Vec::new();
+        let mut pressed_actions = Vec::new();
+        let mut released_fx = Vec::new();
+        let mut shift_bank = None;
+
         ctx.input(|i| {
-            for kb in &self.keybinds {
-                if let Some(k) = kb.key {
-                    if i.key_pressed(k) {
-                        triggered.push(kb.action);
+            let shift = i.modifiers.shift;
+            if shift {
+                // Quick bank select: Shift+A/S/D/F -> Input FX B1-B4, Shift+Z/X/C/V -> Track FX B1-B4
+                for (b, key) in [Key::A, Key::S, Key::D, Key::F].iter().enumerate() {
+                    if i.key_pressed(*key) {
+                        shift_bank = Some((FxTarget::Input, b));
+                    }
+                }
+                for (b, key) in [Key::Z, Key::X, Key::C, Key::V].iter().enumerate() {
+                    if i.key_pressed(*key) {
+                        shift_bank = Some((FxTarget::Track, b));
+                    }
+                }
+            }
+
+            if shift_bank.is_none() {
+                for kb in &self.keybinds {
+                    if let Some(k) = kb.key {
+                        if i.key_pressed(k) {
+                            pressed_actions.push(kb.action);
+                        }
+                        if i.key_released(k) {
+                            match kb.action {
+                                BindableAction::InputFxSlot(s) => {
+                                    released_fx.push((FxTarget::Input, s))
+                                }
+                                BindableAction::TrackFxSlot(s) => {
+                                    released_fx.push((FxTarget::Track, s))
+                                }
+                                _ => {}
+                            }
+                        }
                     }
                 }
             }
         });
-        for action in triggered {
+
+        if let Some((target, bank)) = shift_bank {
+            self.set_fx_bank(target, bank);
+            return;
+        }
+
+        for action in pressed_actions {
             self.trigger_action(action);
+        }
+
+        // Release momentary FX slots cleanly when key goes up
+        for (target, slot) in released_fx {
+            let bank = self.rack(target).active_bank;
+            if self.rack(target).banks[bank].slots[slot].trigger == FxTriggerMode::Momentary {
+                self.set_fx_slot_enabled(target, slot, false);
+            }
         }
     }
 
-    fn render_top_deck(&mut self, ui: &mut egui::Ui) {
-        let total_w = ui.available_width();
-        let top_h = 158.0;
-        let left_w = (total_w * 0.37).max(280.0);
-        let center_w = (total_w * 0.26).max(220.0);
-        let right_w = (total_w - left_w - center_w - 2.0).max(240.0);
+    fn render_fx_rack_panel(
+        &mut self,
+        ui: &mut egui::Ui,
+        target: FxTarget,
+        width: f32,
+        height: f32,
+        horizontal_compact: bool,
+    ) {
+        let title = match target {
+            FxTarget::Input => "INPUT FX",
+            FxTarget::Track => "TRACK FX",
+        };
+        let accent = match target {
+            FxTarget::Input => BOSS_RED,
+            FxTarget::Track => BOSS_AMBER,
+        };
+        let active_bank = self.rack(target).active_bank;
+        let any_on = self
+            .rack(target)
+            .active_slots()
+            .iter()
+            .any(|s| s.enabled && s.fx_type != FxType::Bypass);
 
-        ui.horizontal_top(|ui| {
-            ui.spacing_mut().item_spacing = Vec2::ZERO;
+        egui::Frame::none()
+            .fill(PANEL_BG)
+            .inner_margin(egui::Margin::symmetric(10.0, 8.0))
+            .show(ui, |ui| {
+                let inner_w = (width - 20.0).max(200.0);
+                ui.set_min_size(Vec2::new(inner_w, (height - 16.0).max(52.0)));
 
-            // ── LEFT PANEL: INPUT FX ─────────────────────────────────────
-            ui.allocate_ui_with_layout(
-                Vec2::new(left_w, top_h),
-                egui::Layout::top_down(egui::Align::Min),
-                |ui| {
-                    egui::Frame::none()
-                        .fill(PANEL_BG)
-                        .inner_margin(egui::Margin::symmetric(12.0, 10.0))
-                        .show(ui, |ui| {
-                            ui.set_min_size(Vec2::new(left_w - 24.0, top_h - 20.0));
-                            let mut changed = false;
+                if horizontal_compact {
+                    // Clean Track FX bar: always shows all 4 A-D cards with main fader, never clips
+                    let use_two_rows = inner_w < 1180.0;
+                    if use_two_rows {
+                        ui.vertical(|ui| {
                             ui.horizontal(|ui| {
-                                let active = is_fx_active(&self.input_fx);
-                                draw_led_dot(ui, active, BOSS_RED, 12.0);
-                                ui.add_space(4.0);
+                                draw_led_dot(ui, any_on, accent, 11.0);
+                                ui.add_space(3.0);
                                 ui.label(
-                                    RichText::new("INPUT FX")
-                                        .size(10.5)
-                                        .strong()
-                                        .color(SILKSCREEN),
+                                    RichText::new(title).size(10.5).strong().color(SILKSCREEN),
                                 );
-                                ui.add_space(10.0);
-                                changed |= draw_hw_fader(
-                                    ui,
-                                    "GTR",
-                                    &mut self.input_fx.guitar_mix,
-                                    0.0..=1.0,
-                                    0.0,
-                                    118.0,
-                                    BOSS_AMBER,
-                                    false,
-                                    |v| format!("{:.0}", v * 100.0),
-                                    "Electric guitar amp + 12\" cab sim (double-click to reset)",
-                                );
+                                ui.add_space(6.0);
+                                for b in 0..FX_BANKS {
+                                    let bank_lbl = format!("B{}", b + 1);
+                                    if draw_hw_switch(
+                                        ui,
+                                        active_bank == b,
+                                        &bank_lbl,
+                                        accent,
+                                        Vec2::new(28.0, 18.0),
+                                        true,
+                                    )
+                                    .clicked()
+                                    {
+                                        self.set_fx_bank(target, b);
+                                    }
+                                }
                                 ui.with_layout(
                                     egui::Layout::right_to_left(egui::Align::Center),
                                     |ui| {
                                         if draw_hw_switch(
                                             ui,
                                             false,
-                                            "RESET",
+                                            "ALL OFF",
                                             BOSS_RED,
-                                            Vec2::new(48.0, 17.0),
-                                            active,
+                                            Vec2::new(50.0, 18.0),
+                                            any_on,
                                         )
                                         .clicked()
                                         {
-                                            self.input_fx = FxSettings::default();
-                                            self.audio.send_command(EngineCommand::SetInputFx(
-                                                self.input_fx,
-                                            ));
+                                            for s in 0..FX_SLOTS_PER_BANK {
+                                                self.set_fx_slot_enabled(target, s, false);
+                                            }
                                         }
                                     },
                                 );
                             });
-                            ui.add_space(14.0);
+                            ui.add_space(4.0);
+                            let gap = 6.0;
+                            let card_w = ((inner_w - gap) * 0.5).max(120.0);
+                            ui.horizontal(|ui| {
+                                ui.spacing_mut().item_spacing.x = gap;
+                                self.render_fx_slot_card_grid(ui, target, 0, card_w);
+                                self.render_fx_slot_card_grid(ui, target, 1, card_w);
+                            });
+                            ui.add_space(4.0);
+                            ui.horizontal(|ui| {
+                                ui.spacing_mut().item_spacing.x = gap;
+                                self.render_fx_slot_card_grid(ui, target, 2, card_w);
+                                self.render_fx_slot_card_grid(ui, target, 3, card_w);
+                            });
+                        });
+                    } else {
+                        ui.horizontal(|ui| {
+                            draw_led_dot(ui, any_on, accent, 11.0);
+                            ui.add_space(3.0);
+                            ui.label(RichText::new(title).size(10.5).strong().color(SILKSCREEN));
+                            ui.add_space(6.0);
 
-                            let inner_w = left_w - 24.0;
-                            let col_w = ((inner_w - 16.0) / 3.0).max(88.0);
-                            egui::Grid::new("top_input_fx_grid")
-                                .num_columns(3)
-                                .spacing(Vec2::new(8.0, 14.0))
-                                .min_col_width(col_w)
-                                .show(ui, |ui| {
-                                    changed |= draw_hw_fader(
-                                        ui,
-                                        "GATE",
-                                        &mut self.input_fx.gate_thresh,
-                                        0.0..=0.15,
-                                        0.0,
-                                        col_w,
-                                        BOSS_AMBER,
-                                        false,
-                                        |v| format!("{:.0}", (v / 0.15) * 100.0),
-                                        "Noise gate threshold (double-click to reset)",
-                                    );
-                                    changed |= draw_hw_fader(
-                                        ui,
-                                        "SUB",
-                                        &mut self.input_fx.sub_mix,
-                                        0.0..=1.0,
-                                        0.0,
-                                        col_w,
-                                        BOSS_RED,
-                                        false,
-                                        |v| format!("{:.0}", v * 100.0),
-                                        "-1 octave voice/beatbox sub",
-                                    );
-                                    changed |= draw_hw_fader(
-                                        ui,
-                                        "COMP",
-                                        &mut self.input_fx.comp_amount,
-                                        0.0..=1.0,
-                                        0.0,
-                                        col_w,
-                                        BOSS_GREEN,
-                                        false,
-                                        |v| format!("{:.0}", v * 100.0),
-                                        "Dynamic compressor",
-                                    );
-                                    ui.end_row();
+                            for b in 0..FX_BANKS {
+                                let bank_lbl = format!("B{}", b + 1);
+                                if draw_hw_switch(
+                                    ui,
+                                    active_bank == b,
+                                    &bank_lbl,
+                                    accent,
+                                    Vec2::new(28.0, 20.0),
+                                    true,
+                                )
+                                .clicked()
+                                {
+                                    self.set_fx_bank(target, b);
+                                }
+                            }
+                            ui.add_space(8.0);
 
-                                    changed |= draw_hw_fader(
-                                        ui,
-                                        "DRV",
-                                        &mut self.input_fx.drive,
-                                        0.0..=1.0,
-                                        0.0,
-                                        col_w,
-                                        BOSS_RED,
-                                        false,
-                                        |v| format!("{:.0}", v * 100.0),
-                                        "Soft-clip drive",
-                                    );
-                                    changed |= draw_hw_fader(
-                                        ui,
-                                        "CHR",
-                                        &mut self.input_fx.chorus_mix,
-                                        0.0..=1.0,
-                                        0.0,
-                                        col_w,
-                                        SILKSCREEN,
-                                        false,
-                                        |v| format!("{:.0}", v * 100.0),
-                                        "Stereo chorus",
-                                    );
-                                    changed |= draw_hw_fader(
-                                        ui,
-                                        "FLT",
-                                        &mut self.input_fx.filter_cutoff,
-                                        -1.0..=1.0,
-                                        0.0,
-                                        col_w,
-                                        SILKSCREEN,
-                                        true,
-                                        format_filter,
-                                        "DJ filter (-LPF / OFF / +HPF)",
-                                    );
-                                    ui.end_row();
+                            let used_w = 220.0;
+                            let slot_gap = 6.0;
+                            let slot_w =
+                                ((inner_w - used_w - slot_gap * 3.0) / 4.0).max(180.0);
 
-                                    changed |= draw_hw_fader(
-                                        ui,
-                                        "DLY",
-                                        &mut self.input_fx.delay_mix,
-                                        0.0..=1.0,
-                                        0.0,
-                                        col_w,
-                                        BOSS_AMBER,
-                                        false,
-                                        |v| format!("{:.0}", v * 100.0),
-                                        "Stereo delay mix",
-                                    );
-                                    changed |= draw_hw_fader(
-                                        ui,
-                                        "TIME",
-                                        &mut self.input_fx.delay_time_ms,
-                                        50.0..=900.0,
-                                        375.0,
-                                        col_w,
-                                        BOSS_AMBER,
-                                        false,
-                                        |v| format!("{v:.0}"),
-                                        "Delay time in ms",
-                                    );
-                                    changed |= draw_hw_fader(
-                                        ui,
-                                        "REV",
-                                        &mut self.input_fx.reverb_mix,
-                                        0.0..=1.0,
-                                        0.0,
-                                        col_w,
-                                        SILKSCREEN,
-                                        false,
-                                        |v| format!("{:.0}", v * 100.0),
-                                        "Stereo reverb mix",
-                                    );
-                                    ui.end_row();
-                                });
-                            if changed {
-                                self.audio
-                                    .send_command(EngineCommand::SetInputFx(self.input_fx));
+                            for s in 0..FX_SLOTS_PER_BANK {
+                                if s > 0 {
+                                    ui.add_space(slot_gap);
+                                }
+                                self.render_fx_slot_card_grid(ui, target, s, slot_w);
                             }
                         });
+                    }
+                } else {
+                    // Top-left 2x2 A-D grid (used for Input FX)
+                    ui.horizontal(|ui| {
+                        draw_led_dot(ui, any_on, accent, 11.0);
+                        ui.add_space(4.0);
+                        ui.label(RichText::new(title).size(10.5).strong().color(SILKSCREEN));
+                        ui.add_space(6.0);
+
+                        for b in 0..FX_BANKS {
+                            let bank_lbl = format!("B{}", b + 1);
+                            if draw_hw_switch(
+                                ui,
+                                active_bank == b,
+                                &bank_lbl,
+                                accent,
+                                Vec2::new(26.0, 17.0),
+                                true,
+                            )
+                            .clicked()
+                            {
+                                self.set_fx_bank(target, b);
+                            }
+                        }
+
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            if draw_hw_switch(
+                                ui,
+                                false,
+                                "ALL OFF",
+                                BOSS_RED,
+                                Vec2::new(50.0, 17.0),
+                                any_on,
+                            )
+                            .clicked()
+                            {
+                                for s in 0..FX_SLOTS_PER_BANK {
+                                    self.set_fx_slot_enabled(target, s, false);
+                                }
+                            }
+                        });
+                    });
+
+                    ui.add_space(6.0);
+
+                    let gap = 6.0;
+                    let card_w = ((inner_w - gap) * 0.5).max(120.0);
+                    ui.horizontal(|ui| {
+                        ui.spacing_mut().item_spacing.x = gap;
+                        self.render_fx_slot_card_grid(ui, target, 0, card_w);
+                        self.render_fx_slot_card_grid(ui, target, 1, card_w);
+                    });
+                    ui.add_space(5.0);
+                    ui.horizontal(|ui| {
+                        ui.spacing_mut().item_spacing.x = gap;
+                        self.render_fx_slot_card_grid(ui, target, 2, card_w);
+                        self.render_fx_slot_card_grid(ui, target, 3, card_w);
+                    });
+                }
+            });
+    }
+
+    fn render_fx_slot_card_grid(
+        &mut self,
+        ui: &mut egui::Ui,
+        target: FxTarget,
+        slot_idx: usize,
+        width: f32,
+    ) {
+        let bank = self.rack(target).active_bank;
+        let mut slot = self.rack(target).banks[bank].slots[slot_idx];
+        let accent = match target {
+            FxTarget::Input => BOSS_RED,
+            FxTarget::Track => BOSS_AMBER,
+        };
+        let key_action = match target {
+            FxTarget::Input => BindableAction::InputFxSlot(slot_idx),
+            FxTarget::Track => BindableAction::TrackFxSlot(slot_idx),
+        };
+        let key_lbl = self.key_short(key_action);
+        let (main_lbl, _, _, _) = slot.fx_type.param_labels();
+        let (def_main, _, _, _) = slot.fx_type.default_params();
+        let mut rack_dirty = false;
+        let mut toggled = false;
+
+        egui::Frame::none()
+            .fill(WELL_BG)
+            .stroke(Stroke::new(
+                1.0_f32,
+                if slot.enabled && slot.fx_type != FxType::Bypass {
+                    accent
+                } else {
+                    SEAM
+                },
+            ))
+            .rounding(Rounding::same(3.0))
+            .inner_margin(egui::Margin::symmetric(6.0, 5.0))
+            .show(ui, |ui| {
+                let iw = (width - 14.0).max(96.0);
+                ui.set_width(iw);
+                ui.vertical(|ui| {
+                    ui.horizontal(|ui| {
+                        let pad_lbl = if key_lbl.is_empty() {
+                            slot_letter(slot_idx).to_string()
+                        } else {
+                            format!("{}·{key_lbl}", slot_letter(slot_idx))
+                        };
+                        if draw_hw_switch(
+                            ui,
+                            slot.enabled && slot.fx_type != FxType::Bypass,
+                            &pad_lbl,
+                            accent,
+                            Vec2::new(40.0, 18.0),
+                            slot.fx_type != FxType::Bypass,
+                        )
+                        .clicked()
+                        {
+                            toggled = true;
+                        }
+
+                        let combo_id = format!("{:?}_b{bank}_s{slot_idx}_grid", target);
+                        let combo_w = (iw - 122.0).max(46.0);
+                        egui::ComboBox::from_id_salt(combo_id)
+                            .width(combo_w)
+                            .height(320.0)
+                            .selected_text(slot.fx_type.short_name())
+                            .show_ui(ui, |ui| {
+                                for &ft in FxType::available_for(target) {
+                                    if ui
+                                        .selectable_label(slot.fx_type == ft, ft.display_name())
+                                        .clicked()
+                                    {
+                                        slot.set_type(ft);
+                                        rack_dirty = true;
+                                    }
+                                }
+                            });
+
+                        if draw_hw_switch(
+                            ui,
+                            slot.trigger == FxTriggerMode::Momentary,
+                            slot.trigger.short_label(),
+                            BOSS_AMBER,
+                            Vec2::new(28.0, 18.0),
+                            true,
+                        )
+                        .on_hover_text("TGL = tap on/off · MOM = hold key to activate")
+                        .clicked()
+                        {
+                            slot.trigger = match slot.trigger {
+                                FxTriggerMode::Toggle => FxTriggerMode::Momentary,
+                                FxTriggerMode::Momentary => FxTriggerMode::Toggle,
+                            };
+                            rack_dirty = true;
+                        }
+
+                        let is_editing = self.editing_fx == Some((target, slot_idx));
+                        if draw_hw_switch(
+                            ui,
+                            is_editing,
+                            "ED",
+                            SILKSCREEN,
+                            Vec2::new(22.0, 18.0),
+                            slot.fx_type != FxType::Bypass,
+                        )
+                        .on_hover_text("Edit full effect parameters")
+                        .clicked()
+                        {
+                            self.editing_fx = if is_editing {
+                                None
+                            } else {
+                                Some((target, slot_idx))
+                            };
+                        }
+                    });
+
+                    ui.add_space(3.0);
+
+                    if draw_hw_fader(
+                        ui,
+                        main_lbl,
+                        &mut slot.main,
+                        0.0..=1.0,
+                        def_main,
+                        iw,
+                        accent,
+                        false,
+                        |v| format!("{:.0}", v * 100.0),
+                        "Main effect control (double-click to reset)",
+                    ) {
+                        rack_dirty = true;
+                    }
+                });
+            });
+
+        if rack_dirty {
+            self.rack_mut(target).banks[bank].slots[slot_idx] = slot;
+            self.sync_rack(target);
+        }
+        if toggled {
+            self.set_fx_slot_enabled(target, slot_idx, !slot.enabled);
+        }
+    }
+
+    fn render_top_deck(&mut self, ui: &mut egui::Ui) {
+        let total_w = ui.available_width();
+        let top_h = 160.0;
+        let left_w = (total_w * 0.42).max(290.0);
+        let center_w = (total_w * 0.23).max(206.0);
+        let right_w = (total_w - left_w - center_w - 2.0).max(230.0);
+
+        ui.horizontal_top(|ui| {
+            ui.spacing_mut().item_spacing = Vec2::ZERO;
+
+            // ── LEFT PANEL: INPUT FX A-D x 4 BANKS ───────────────────────
+            ui.allocate_ui_with_layout(
+                Vec2::new(left_w, top_h),
+                egui::Layout::top_down(egui::Align::Min),
+                |ui| {
+                    self.render_fx_rack_panel(ui, FxTarget::Input, left_w, top_h, false);
                 },
             );
 
@@ -626,12 +1093,11 @@ impl LoopstationApp {
                 |ui| {
                     egui::Frame::none()
                         .fill(CHASSIS_BG)
-                        .inner_margin(egui::Margin::symmetric(12.0, 10.0))
+                        .inner_margin(egui::Margin::symmetric(10.0, 10.0))
                         .show(ui, |ui| {
-                            let inner_w = center_w - 24.0;
+                            let inner_w = center_w - 20.0;
                             ui.set_min_size(Vec2::new(inner_w, top_h - 20.0));
 
-                            // Recessed monochrome backlit LCD display
                             egui::Frame::none()
                                 .fill(WELL_BG)
                                 .stroke(Stroke::new(1.5_f32, Color32::from_rgb(56, 58, 64)))
@@ -736,14 +1202,13 @@ impl LoopstationApp {
 
                             ui.add_space(6.0);
 
-                            // Switch row under LCD
                             let sw_gap = 4.0;
-                            let sw_w = ((inner_w - sw_gap * 3.0) / 4.0).max(40.0);
+                            let sw_w = ((inner_w - sw_gap * 3.0) / 4.0).max(38.0);
                             ui.horizontal(|ui| {
                                 ui.spacing_mut().item_spacing.x = sw_gap;
                                 let tap_lbl = match self.key_short(BindableAction::TapTempo) {
                                     k if k.is_empty() => "TAP".to_string(),
-                                    k => format!("TAP · {k}"),
+                                    k => format!("TAP·{k}"),
                                 };
                                 if draw_hw_switch(
                                     ui,
@@ -759,7 +1224,7 @@ impl LoopstationApp {
                                 }
                                 let met_lbl = match self.key_short(BindableAction::ToggleMetronome) {
                                     k if k.is_empty() => "MET".to_string(),
-                                    k => format!("MET · {k}"),
+                                    k => format!("MET·{k}"),
                                 };
                                 if draw_hw_switch(
                                     ui,
@@ -811,8 +1276,7 @@ impl LoopstationApp {
 
                             ui.add_space(5.0);
 
-                            // Global transport pads
-                            let tr_w = ((inner_w - sw_gap * 2.0) / 3.0).max(52.0);
+                            let tr_w = ((inner_w - sw_gap * 2.0) / 3.0).max(50.0);
                             ui.horizontal(|ui| {
                                 ui.spacing_mut().item_spacing.x = sw_gap;
                                 let start_key = self.key_short(BindableAction::StartAll);
@@ -830,11 +1294,11 @@ impl LoopstationApp {
                                 {
                                     self.trigger_action(BindableAction::StartAll);
                                 }
-                                let stop_all_key = self.key_short(BindableAction::StopAll);
+                                let stop_key = self.key_short(BindableAction::StartStopAll);
                                 if draw_hw_pad(
                                     ui,
                                     "STOP",
-                                    &stop_all_key,
+                                    &stop_key,
                                     Vec2::new(tr_w, 32.0),
                                     Color32::from_rgb(56, 20, 22),
                                     BOSS_RED,
@@ -845,11 +1309,11 @@ impl LoopstationApp {
                                 {
                                     self.trigger_action(BindableAction::StopAll);
                                 }
-                                let clr_all_key = self.key_short(BindableAction::ClearAll);
+                                let clr_key = self.key_short(BindableAction::ClearAll);
                                 if draw_hw_pad(
                                     ui,
                                     "CLEAR",
-                                    &clr_all_key,
+                                    &clr_key,
                                     Vec2::new(tr_w, 32.0),
                                     Color32::from_rgb(30, 32, 36),
                                     SILKSCREEN,
@@ -864,7 +1328,6 @@ impl LoopstationApp {
 
                             ui.add_space(5.0);
 
-                            // Metronome volume fader
                             if draw_hw_fader(
                                 ui,
                                 "MET",
@@ -894,9 +1357,9 @@ impl LoopstationApp {
                 |ui| {
                     egui::Frame::none()
                         .fill(PANEL_BG)
-                        .inner_margin(egui::Margin::symmetric(12.0, 10.0))
+                        .inner_margin(egui::Margin::symmetric(10.0, 10.0))
                         .show(ui, |ui| {
-                            let inner_w = right_w - 24.0;
+                            let inner_w = right_w - 20.0;
                             ui.set_min_size(Vec2::new(inner_w, top_h - 20.0));
 
                             ui.horizontal(|ui| {
@@ -909,11 +1372,13 @@ impl LoopstationApp {
                                 ui.with_layout(
                                     egui::Layout::right_to_left(egui::Align::Center),
                                     |ui| {
-                                        let mon_base = if self.monitor_enabled { "MON ON" } else { "MON" };
-                                        let mon_lbl = match self.key_short(BindableAction::ToggleMonitor) {
-                                            k if k.is_empty() => mon_base.to_string(),
-                                            k => format!("{mon_base} · {k}"),
-                                        };
+                                        let mon_base =
+                                            if self.monitor_enabled { "MON ON" } else { "MON" };
+                                        let mon_lbl =
+                                            match self.key_short(BindableAction::ToggleMonitor) {
+                                                k if k.is_empty() => mon_base.to_string(),
+                                                k => format!("{mon_base}·{k}"),
+                                            };
                                         if draw_hw_switch(
                                             ui,
                                             self.monitor_enabled,
@@ -945,20 +1410,19 @@ impl LoopstationApp {
                             });
                             ui.add_space(5.0);
 
-                            // IN selector
                             ui.horizontal(|ui| {
                                 ui.add_sized(
-                                    [30.0, 18.0],
+                                    [28.0, 18.0],
                                     egui::Label::new(
                                         RichText::new("IN").size(9.5).strong().color(SILKSCREEN_DIM),
                                     ),
                                 );
                                 let cur_in = self.audio.current_input_name.clone();
                                 let cur_in_str = cur_in.as_deref().unwrap_or("default");
-                                let in_w = (inner_w - 36.0).max(80.0);
+                                let in_w = (inner_w - 46.0).max(80.0);
                                 egui::ComboBox::from_id_salt("rc_in_dev")
                                     .width(in_w)
-                                    .selected_text(short_label(cur_in_str, 26))
+                                    .selected_text(short_label(cur_in_str, 24))
                                     .show_ui(ui, |ui| {
                                         for dev in &self.input_devices {
                                             let lbl = if dev.is_default {
@@ -978,10 +1442,9 @@ impl LoopstationApp {
 
                             ui.add_space(2.0);
 
-                            // OUT + buffer
                             ui.horizontal(|ui| {
                                 ui.add_sized(
-                                    [30.0, 18.0],
+                                    [28.0, 18.0],
                                     egui::Label::new(
                                         RichText::new("OUT")
                                             .size(9.5)
@@ -991,11 +1454,11 @@ impl LoopstationApp {
                                 );
                                 let cur_out = self.audio.current_output_name.clone();
                                 let cur_out_str = cur_out.as_deref().unwrap_or("default");
-                                let buf_w = 64.0;
-                                let out_w = (inner_w - 36.0 - buf_w - 6.0).max(60.0);
+                                let buf_w = 56.0;
+                                let out_w = (inner_w - 46.0 - buf_w - 8.0).max(56.0);
                                 egui::ComboBox::from_id_salt("rc_out_dev")
                                     .width(out_w)
-                                    .selected_text(short_label(cur_out_str, 18))
+                                    .selected_text(short_label(cur_out_str, 16))
                                     .show_ui(ui, |ui| {
                                         for dev in &self.output_devices {
                                             let lbl = if dev.is_default {
@@ -1025,6 +1488,7 @@ impl LoopstationApp {
                                                 .clicked()
                                             {
                                                 self.audio.set_buffer_size(sz);
+                                                self.persist_config();
                                             }
                                         }
                                     });
@@ -1032,9 +1496,8 @@ impl LoopstationApp {
 
                             ui.add_space(4.0);
 
-                            // GAIN + MASTER faders with stereo meter
-                            let fader_w = (inner_w * 0.62).max(110.0);
-                            let meter_w = (inner_w - fader_w - 10.0).max(40.0);
+                            let fader_w = (inner_w * 0.62).max(100.0);
+                            let meter_w = (inner_w - fader_w - 10.0).max(36.0);
                             ui.horizontal(|ui| {
                                 if draw_hw_fader(
                                     ui,
@@ -1085,11 +1548,10 @@ impl LoopstationApp {
                                 );
                             });
 
-                            ui.add_space(4.0);
+                            ui.add_space(5.0);
 
-                            // Bottom utility switch row
                             let ug = 5.0;
-                            let uw = ((inner_w - ug * 2.0) / 3.0).max(52.0);
+                            let uw = ((inner_w - ug * 2.0 - 8.0) / 3.0).max(48.0);
                             ui.horizontal(|ui| {
                                 ui.spacing_mut().item_spacing.x = ug;
                                 if draw_hw_switch(
@@ -1154,29 +1616,17 @@ impl LoopstationApp {
         let ctrl_w = inner_w.min(248.0);
         let ctrl_lead = ((inner_w - ctrl_w) * 0.5).max(0.0);
 
-        // Compute responsive wheel & tall vertical fader height so strips fill the console
-        let wheel_sz = (inner_w * 0.62).clamp(112.0, 200.0);
-        let rec_h = if wide { 64.0 } else { 48.0 };
-        let sub_pad_h = if wide { 36.0 } else { 30.0 };
-        let sw_h = if wide { 25.0 } else { 21.0 };
-        let fader_w = if wide { 96.0 } else { 58.0 };
+        let wheel_sz = (inner_w * 0.60).clamp(108.0, 188.0);
+        let rec_h = if wide { 58.0 } else { 44.0 };
+        let sub_pad_h = if wide { 34.0 } else { 28.0 };
+        let sw_h = if wide { 24.0 } else { 20.0 };
+        let fader_w = if wide { 92.0 } else { 56.0 };
         let meter_w = if wide { 22.0 } else { 16.0 };
-        let fx_open = self.track_fx_open[i];
-        let fx_bay_h = if fx_open { 74.0 } else { 0.0 };
-        let fixed_h = 30.0 /* header */
-            + wheel_sz
-            + 24.0 /* vol label */
-            + rec_h
-            + sub_pad_h
-            + sw_h * 2.0
-            + 24.0 /* pan */
-            + sw_h /* fx toggle */
-            + fx_bay_h
-            + 66.0 /* spacing */;
-        let fader_h = (strip_h - fixed_h).clamp(120.0, 390.0);
+        let fixed_h = 30.0 + wheel_sz + 24.0 + rec_h + sub_pad_h + sw_h * 3.0 + 24.0 + 68.0;
+        let fader_h = (strip_h - fixed_h).clamp(96.0, 360.0);
 
         let strip_bg = if is_focused {
-            Color32::from_rgb(26, 27, 31)
+            Color32::from_rgb(27, 29, 34)
         } else {
             CHASSIS_BG
         };
@@ -1185,23 +1635,57 @@ impl LoopstationApp {
             .fill(strip_bg)
             .inner_margin(egui::Margin::symmetric(pad_x, 8.0))
             .show(ui, |ui| {
+                let rect = ui.max_rect();
+                if is_focused {
+                    ui.painter().line_segment(
+                        [
+                            egui::Pos2::new(rect.min.x, rect.min.y + 1.0),
+                            egui::Pos2::new(rect.max.x, rect.min.y + 1.0),
+                        ],
+                        Stroke::new(2.0_f32, BOSS_AMBER),
+                    );
+                }
                 ui.set_min_size(Vec2::new(inner_w, (strip_h - 16.0).max(200.0)));
                 ui.vertical(|ui| {
-                    // Header: focus LED + TRACK N + subtle x
                     ui.horizontal(|ui| {
                         let led_col = if t.state != TrackState::Empty {
                             state_col
+                        } else if is_focused {
+                            BOSS_AMBER
                         } else {
                             BOSS_RED
                         };
-                        draw_led_dot(ui, is_focused || matches!(t.state, TrackState::Recording | TrackState::Playing | TrackState::Overdubbing), led_col, 11.0);
+                        draw_led_dot(
+                            ui,
+                            is_focused
+                                || matches!(
+                                    t.state,
+                                    TrackState::Recording
+                                        | TrackState::Playing
+                                        | TrackState::Overdubbing
+                                ),
+                            led_col,
+                            11.0,
+                        );
                         ui.add_space(4.0);
                         ui.label(
                             RichText::new(format!("TRACK {}", i + 1))
                                 .size(11.0)
                                 .strong()
-                                .color(if is_focused { SILKSCREEN } else { SILKSCREEN_DIM }),
+                                .color(if is_focused {
+                                    SILKSCREEN
+                                } else {
+                                    SILKSCREEN_DIM
+                                }),
                         );
+                        if is_focused {
+                            ui.label(
+                                RichText::new("FOCUS")
+                                    .monospace()
+                                    .size(8.5)
+                                    .color(BOSS_AMBER),
+                            );
+                        }
                         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                             if self.num_tracks() > 1 {
                                 let x_btn = ui.add(
@@ -1220,9 +1704,8 @@ impl LoopstationApp {
                         });
                     });
 
-                    ui.add_space(6.0);
+                    ui.add_space(5.0);
 
-                    // Illuminated RC-505mkII loop wheel
                     ui.vertical_centered(|ui| {
                         if draw_loop_wheel(
                             ui,
@@ -1242,9 +1725,8 @@ impl LoopstationApp {
                         }
                     });
 
-                    ui.add_space(8.0);
+                    ui.add_space(6.0);
 
-                    // Tall vertical volume fader + paired stereo LED meter
                     ui.vertical_centered(|ui| {
                         ui.horizontal(|ui| {
                             let bay_w = fader_w + 12.0 + meter_w;
@@ -1274,7 +1756,7 @@ impl LoopstationApp {
                             ui.add_space(12.0);
                             draw_vertical_stereo_meter(ui, t.peak_l, t.peak_r, meter_w, fader_h);
                         });
-                        ui.add_space(4.0);
+                        ui.add_space(3.0);
                         ui.label(
                             RichText::new(format!("LEVEL {:.0}%", self.track_volumes[i] * 100.0))
                                 .monospace()
@@ -1283,31 +1765,41 @@ impl LoopstationApp {
                         );
                     });
 
-                    ui.add_space(10.0);
+                    ui.add_space(8.0);
 
-                    // Centered proportioned control deck (never stretches into 360px pancakes)
                     ui.horizontal(|ui| {
                         if ctrl_lead > 0.0 {
                             ui.add_space(ctrl_lead);
                         }
                         ui.allocate_ui_with_layout(
-                            Vec2::new(ctrl_w, (strip_h - wheel_sz - fader_h - 80.0).max(180.0)),
+                            Vec2::new(ctrl_w, (strip_h - wheel_sz - fader_h - 80.0).max(170.0)),
                             egui::Layout::top_down(egui::Align::Min),
                             |ui| {
                                 let (rec_lbl, rec_fill, rec_accent, rec_lit) = match t.state {
-                                    TrackState::Empty => ("REC", Color32::from_rgb(84, 24, 26), BOSS_RED, false),
-                                    TrackState::WaitingToRec => {
-                                        ("WAIT", Color32::from_rgb(88, 68, 18), widgets::BOSS_YELLOW, true)
+                                    TrackState::Empty => {
+                                        ("REC", Color32::from_rgb(84, 24, 26), BOSS_RED, false)
                                     }
-                                    TrackState::Recording => ("REC", BOSS_RED.gamma_multiply(0.82), BOSS_RED, true),
-                                    TrackState::Playing => ("DUB", Color32::from_rgb(20, 72, 42), BOSS_GREEN, true),
+                                    TrackState::WaitingToRec => (
+                                        "WAIT",
+                                        Color32::from_rgb(88, 68, 18),
+                                        widgets::BOSS_YELLOW,
+                                        true,
+                                    ),
+                                    TrackState::Recording => {
+                                        ("REC", BOSS_RED.gamma_multiply(0.82), BOSS_RED, true)
+                                    }
+                                    TrackState::Playing => {
+                                        ("DUB", Color32::from_rgb(20, 72, 42), BOSS_GREEN, true)
+                                    }
                                     TrackState::Overdubbing => {
                                         ("DUB", Color32::from_rgb(92, 56, 16), BOSS_AMBER, true)
                                     }
                                     TrackState::WaitingToStop => {
                                         ("STOP", Color32::from_rgb(62, 65, 72), SILKSCREEN, true)
                                     }
-                                    TrackState::Stopped => ("PLAY", Color32::from_rgb(42, 46, 52), BOSS_GREEN, false),
+                                    TrackState::Stopped => {
+                                        ("PLAY", Color32::from_rgb(42, 46, 52), BOSS_GREEN, false)
+                                    }
                                 };
                                 let rec_key = self.key_short(BindableAction::TrackRecDub(i));
                                 if draw_hw_pad(
@@ -1327,17 +1819,28 @@ impl LoopstationApp {
                                 .clicked()
                                 {
                                     self.focused_track = i;
-                                    self.audio
-                                        .send_command(EngineCommand::TrackAction(i, TrackCmd::RecPlayDub));
+                                    self.audio.send_command(EngineCommand::TrackAction(
+                                        i,
+                                        TrackCmd::RecPlayDub,
+                                    ));
                                 }
 
-                                ui.add_space(6.0);
+                                ui.add_space(5.0);
 
                                 let gap = 6.0;
                                 let half_w = ((ctrl_w - gap) * 0.5).max(40.0);
                                 let has_audio = t.state != TrackState::Empty;
                                 let stop_key = self.key_short(BindableAction::TrackStop(i));
-                                let os_key = self.key_short(BindableAction::TrackOneShot(i));
+                                let os_key = if is_focused {
+                                    let direct = self.key_short(BindableAction::TrackOneShot(i));
+                                    if direct.is_empty() {
+                                        self.key_short(BindableAction::FocusedOneShot)
+                                    } else {
+                                        direct
+                                    }
+                                } else {
+                                    self.key_short(BindableAction::TrackOneShot(i))
+                                };
                                 ui.horizontal(|ui| {
                                     ui.spacing_mut().item_spacing.x = gap;
                                     if draw_hw_pad(
@@ -1376,16 +1879,32 @@ impl LoopstationApp {
                                     }
                                 });
 
-                                ui.add_space(8.0);
+                                ui.add_space(6.0);
 
                                 let tw = ((ctrl_w - gap * 2.0) / 3.0).max(30.0);
-                                let undo_lbl = match self.key_short(BindableAction::TrackUndo(i)) {
-                                    k if k.is_empty() => format!("U{}", t.undo_depth),
-                                    k => format!("U{}·{k}", t.undo_depth),
+                                let undo_lbl = if is_focused {
+                                    match self.key_short(BindableAction::FocusedUndo) {
+                                        k if k.is_empty() => format!("U{}", t.undo_depth),
+                                        k => format!("U{}·{k}", t.undo_depth),
+                                    }
+                                } else {
+                                    format!("U{}", t.undo_depth)
                                 };
-                                let clr_lbl = match self.key_short(BindableAction::TrackClear(i)) {
-                                    k if k.is_empty() => "CLR".to_string(),
-                                    k => format!("CLR·{k}"),
+                                let redo_lbl = if is_focused {
+                                    match self.key_short(BindableAction::FocusedRedo) {
+                                        k if k.is_empty() => format!("R{}", t.redo_depth),
+                                        k => format!("R{}·{k}", t.redo_depth),
+                                    }
+                                } else {
+                                    format!("R{}", t.redo_depth)
+                                };
+                                let clr_lbl = if is_focused {
+                                    match self.key_short(BindableAction::FocusedClear) {
+                                        k if k.is_empty() => "CLR".to_string(),
+                                        k => format!("CLR·{k}"),
+                                    }
+                                } else {
+                                    "CLR".to_string()
                                 };
                                 ui.horizontal(|ui| {
                                     ui.spacing_mut().item_spacing.x = gap;
@@ -1406,7 +1925,7 @@ impl LoopstationApp {
                                     if draw_hw_switch(
                                         ui,
                                         false,
-                                        &format!("R{}", t.redo_depth),
+                                        &redo_lbl,
                                         SILKSCREEN,
                                         Vec2::new(tw, sw_h),
                                         t.redo_depth > 0,
@@ -1498,12 +2017,14 @@ impl LoopstationApp {
                                     )
                                     .clicked()
                                     {
-                                        self.audio
-                                            .send_command(EngineCommand::SetTrackLoopSync(i, !t.loop_sync));
+                                        self.audio.send_command(EngineCommand::SetTrackLoopSync(
+                                            i,
+                                            !t.loop_sync,
+                                        ));
                                     }
                                 });
 
-                                ui.add_space(8.0);
+                                ui.add_space(6.0);
 
                                 if draw_hw_fader(
                                     ui,
@@ -1523,72 +2044,36 @@ impl LoopstationApp {
 
                                 ui.add_space(5.0);
 
-                                let fx_active = is_fx_active(&self.track_fx[i]);
+                                // Per-track send switch into the shared RC-505mkII Track FX bus
+                                let fx_send = self.track_fx_send[i];
+                                let fx_lbl = if is_focused {
+                                    match self.key_short(BindableAction::ToggleFocusedFxSend) {
+                                        k if k.is_empty() => {
+                                            if fx_send { "FX SEND ON" } else { "FX SEND OFF" }.to_string()
+                                        }
+                                        k => format!(
+                                            "{}·{k}",
+                                            if fx_send { "FX ON" } else { "FX OFF" }
+                                        ),
+                                    }
+                                } else {
+                                    if fx_send { "FX SEND ON" } else { "FX SEND OFF" }.to_string()
+                                };
                                 if draw_hw_switch(
                                     ui,
-                                    fx_open || fx_active,
-                                    if fx_active { "TRACK FX •" } else { "TRACK FX" },
-                                    BOSS_RED,
+                                    fx_send,
+                                    &fx_lbl,
+                                    BOSS_AMBER,
                                     Vec2::new(ctrl_w, sw_h),
                                     true,
                                 )
+                                .on_hover_text("Route this track through the shared Track FX bus")
                                 .clicked()
                                 {
-                                    self.track_fx_open[i] = !self.track_fx_open[i];
-                                }
-
-                                if fx_open {
-                                    ui.add_space(5.0);
-                                    egui::Frame::none()
-                                        .fill(WELL_BG)
-                                        .stroke(Stroke::new(1.0_f32, SEAM))
-                                        .rounding(Rounding::same(2.0))
-                                        .inner_margin(egui::Margin::same(6.0))
-                                        .show(ui, |ui| {
-                                            let fx_w = (ctrl_w - 14.0).max(80.0);
-                                            let mut changed = false;
-                                            let fx = &mut self.track_fx[i];
-                                            changed |= draw_hw_fader(
-                                                ui,
-                                                "FLT",
-                                                &mut fx.filter_cutoff,
-                                                -1.0..=1.0,
-                                                0.0,
-                                                fx_w,
-                                                SILKSCREEN,
-                                                true,
-                                                format_filter,
-                                                "DJ filter (-LPF / OFF / +HPF)",
-                                            );
-                                            changed |= draw_hw_fader(
-                                                ui,
-                                                "DLY",
-                                                &mut fx.delay_mix,
-                                                0.0..=1.0,
-                                                0.0,
-                                                fx_w,
-                                                BOSS_AMBER,
-                                                false,
-                                                |v| format!("{:.0}%", v * 100.0),
-                                                "Stereo delay mix",
-                                            );
-                                            changed |= draw_hw_fader(
-                                                ui,
-                                                "REV",
-                                                &mut fx.reverb_mix,
-                                                0.0..=1.0,
-                                                0.0,
-                                                fx_w,
-                                                SILKSCREEN,
-                                                false,
-                                                |v| format!("{:.0}%", v * 100.0),
-                                                "Stereo reverb mix",
-                                            );
-                                            if changed {
-                                                self.audio
-                                                    .send_command(EngineCommand::SetTrackFx(i, *fx));
-                                            }
-                                        });
+                                    let next = !fx_send;
+                                    self.track_fx_send[i] = next;
+                                    self.audio
+                                        .send_command(EngineCommand::SetTrackFxSend(i, next));
                                 }
                             },
                         );
@@ -1610,14 +2095,33 @@ impl eframe::App for LoopstationApp {
         self.handle_keyboard(ctx);
         ctx.request_repaint_after(std::time::Duration::from_millis(16));
 
-        // Top Deck: Input FX | LCD & Transport | Output / I/O
+        // Top Deck: Input FX (A-D x 4) | LCD & Transport | Output / I/O
         egui::TopBottomPanel::top("rc505_top_deck")
             .frame(egui::Frame::none().fill(PANEL_BG))
             .show(ctx, |ui| {
                 self.render_top_deck(ui);
                 let rect = ui.max_rect();
                 ui.painter().line_segment(
-                    [egui::Pos2::new(rect.min.x, rect.max.y - 0.5), egui::Pos2::new(rect.max.x, rect.max.y - 0.5)],
+                    [
+                        egui::Pos2::new(rect.min.x, rect.max.y - 0.5),
+                        egui::Pos2::new(rect.max.x, rect.max.y - 0.5),
+                    ],
+                    Stroke::new(1.0_f32, SEAM),
+                );
+            });
+
+        // Slim Shared Track FX Rack Bar (RC-505mkII A-D x 4 banks)
+        egui::TopBottomPanel::top("rc505_track_fx_bar")
+            .frame(egui::Frame::none().fill(PANEL_BG))
+            .show(ctx, |ui| {
+                let w = ui.available_width();
+                self.render_fx_rack_panel(ui, FxTarget::Track, w, 44.0, true);
+                let rect = ui.max_rect();
+                ui.painter().line_segment(
+                    [
+                        egui::Pos2::new(rect.min.x, rect.max.y - 0.5),
+                        egui::Pos2::new(rect.max.x, rect.max.y - 0.5),
+                    ],
                     Stroke::new(1.0_f32, SEAM),
                 );
             });
@@ -1633,9 +2137,9 @@ impl eframe::App for LoopstationApp {
                 let strip_w = ((avail.x - seam_total) / cols as f32).max(160.0);
                 let num_rows = (n + cols - 1) / cols;
                 let strip_h = if num_rows == 1 {
-                    avail.y.max(460.0)
+                    avail.y.max(430.0)
                 } else {
-                    (avail.y / 2.0).max(480.0)
+                    (avail.y / 2.0).max(460.0)
                 };
 
                 egui::ScrollArea::vertical()
@@ -1655,7 +2159,9 @@ impl eframe::App for LoopstationApp {
                                             Vec2::new(strip_w, strip_h),
                                             egui::Layout::top_down(egui::Align::Min),
                                             |ui| {
-                                                self.render_channel_strip(ui, idx, strip_w, strip_h);
+                                                self.render_channel_strip(
+                                                    ui, idx, strip_w, strip_h,
+                                                );
                                             },
                                         );
                                     }
@@ -1664,7 +2170,10 @@ impl eframe::App for LoopstationApp {
                             if row_end < n {
                                 let r = ui.max_rect();
                                 ui.painter().line_segment(
-                                    [egui::Pos2::new(r.min.x, r.max.y), egui::Pos2::new(r.max.x, r.max.y)],
+                                    [
+                                        egui::Pos2::new(r.min.x, r.max.y),
+                                        egui::Pos2::new(r.max.x, r.max.y),
+                                    ],
                                     Stroke::new(1.0_f32, SEAM),
                                 );
                             }
@@ -1672,6 +2181,149 @@ impl eframe::App for LoopstationApp {
                         }
                     });
             });
+
+        // Expandable FX Slot EDIT Drawer
+        if let Some((target, slot_idx)) = self.editing_fx {
+            let bank = self.rack(target).active_bank;
+            let mut slot = self.rack(target).banks[bank].slots[slot_idx];
+            let mut open = true;
+            let title = format!(
+                "{} FX · Bank {} · Slot {} — {}",
+                match target {
+                    FxTarget::Input => "INPUT",
+                    FxTarget::Track => "TRACK",
+                },
+                bank + 1,
+                slot_letter(slot_idx),
+                slot.fx_type.display_name()
+            );
+            let accent = match target {
+                FxTarget::Input => BOSS_RED,
+                FxTarget::Track => BOSS_AMBER,
+            };
+            let mut dirty = false;
+            let mut toggled = false;
+
+            egui::Window::new(title)
+                .open(&mut open)
+                .resizable(false)
+                .default_width(320.0)
+                .frame(
+                    egui::Frame::window(&ctx.style())
+                        .fill(PANEL_BG)
+                        .stroke(Stroke::new(1.0_f32, SEAM))
+                        .rounding(Rounding::same(4.0))
+                        .inner_margin(egui::Margin::same(12.0)),
+                )
+                .show(ctx, |ui| {
+                    ui.horizontal(|ui| {
+                        if draw_hw_switch(
+                            ui,
+                            slot.enabled && slot.fx_type != FxType::Bypass,
+                            if slot.enabled { "ON" } else { "OFF" },
+                            accent,
+                            Vec2::new(48.0, 22.0),
+                            slot.fx_type != FxType::Bypass,
+                        )
+                        .clicked()
+                        {
+                            toggled = true;
+                        }
+                        if draw_hw_switch(
+                            ui,
+                            slot.trigger == FxTriggerMode::Momentary,
+                            if slot.trigger == FxTriggerMode::Momentary {
+                                "MOMENTARY (HOLD)"
+                            } else {
+                                "TOGGLE (LATCH)"
+                            },
+                            BOSS_AMBER,
+                            Vec2::new(140.0, 22.0),
+                            true,
+                        )
+                        .clicked()
+                        {
+                            slot.trigger = match slot.trigger {
+                                FxTriggerMode::Toggle => FxTriggerMode::Momentary,
+                                FxTriggerMode::Momentary => FxTriggerMode::Toggle,
+                            };
+                            dirty = true;
+                        }
+                    });
+                    ui.add_space(10.0);
+
+                    let (l0, l1, l2, l3) = slot.fx_type.param_labels();
+                    let (d0, d1, d2, d3) = slot.fx_type.default_params();
+                    let fw = 280.0;
+                    dirty |= draw_hw_fader(
+                        ui,
+                        l0,
+                        &mut slot.main,
+                        0.0..=1.0,
+                        d0,
+                        fw,
+                        accent,
+                        false,
+                        |v| format!("{:.0}%", v * 100.0),
+                        "Primary parameter",
+                    );
+                    ui.add_space(6.0);
+                    dirty |= draw_hw_fader(
+                        ui,
+                        l1,
+                        &mut slot.p1,
+                        0.0..=1.0,
+                        d1,
+                        fw,
+                        SILKSCREEN,
+                        false,
+                        |v| format!("{:.0}%", v * 100.0),
+                        "Parameter 1",
+                    );
+                    ui.add_space(6.0);
+                    dirty |= draw_hw_fader(
+                        ui,
+                        l2,
+                        &mut slot.p2,
+                        0.0..=1.0,
+                        d2,
+                        fw,
+                        SILKSCREEN,
+                        false,
+                        |v| format!("{:.0}%", v * 100.0),
+                        "Parameter 2",
+                    );
+                    ui.add_space(6.0);
+                    dirty |= draw_hw_fader(
+                        ui,
+                        l3,
+                        &mut slot.p3,
+                        0.0..=1.0,
+                        d3,
+                        fw,
+                        SILKSCREEN,
+                        false,
+                        |v| format!("{:.0}%", v * 100.0),
+                        "Parameter 3",
+                    );
+                    ui.add_space(8.0);
+                    if ui.button("Reset Effect Defaults").clicked() {
+                        slot.set_type(slot.fx_type);
+                        dirty = true;
+                    }
+                });
+
+            if dirty {
+                self.rack_mut(target).banks[bank].slots[slot_idx] = slot;
+                self.sync_rack(target);
+            }
+            if toggled {
+                self.set_fx_slot_enabled(target, slot_idx, !slot.enabled);
+            }
+            if !open {
+                self.editing_fx = None;
+            }
+        }
 
         // Keybinds modal
         if self.show_keybinds {
@@ -1687,15 +2339,21 @@ impl eframe::App for LoopstationApp {
                         .inner_margin(egui::Margin::same(12.0)),
                 )
                 .show(ctx, |ui| {
-                    ui.label(
-                        RichText::new(
-                            "Click any key button and press a key to rebind (Esc cancels).",
-                        )
-                        .size(11.5)
-                        .color(SILKSCREEN_DIM),
-                    );
+                    ui.horizontal(|ui| {
+                        ui.label(
+                            RichText::new(
+                                "Auto-saved. Click any key button to rebind (Esc cancels). Shift+A–F / Shift+Z–V jump banks.",
+                            )
+                            .size(11.0)
+                            .color(SILKSCREEN_DIM),
+                        );
+                        if ui.small_button("Reset Defaults").clicked() {
+                            self.keybinds = default_keybinds();
+                            self.persist_config();
+                        }
+                    });
                     ui.add_space(8.0);
-                    egui::ScrollArea::vertical().max_height(380.0).show(ui, |ui| {
+                    egui::ScrollArea::vertical().max_height(400.0).show(ui, |ui| {
                         egui::Grid::new("keybind_grid")
                             .striped(true)
                             .spacing(Vec2::new(12.0, 4.0))
@@ -1749,6 +2407,7 @@ impl eframe::App for LoopstationApp {
                                             .clicked()
                                     {
                                         self.keybinds[idx].key = None;
+                                        self.persist_config();
                                     }
                                     ui.end_row();
                                 }
@@ -1774,19 +2433,6 @@ fn short_label(s: &str, max_chars: usize) -> String {
     }
 }
 
-fn is_fx_active(fx: &FxSettings) -> bool {
-    let d = FxSettings::default();
-    (fx.gate_thresh - d.gate_thresh).abs() > 0.001
-        || (fx.sub_mix - d.sub_mix).abs() > 0.005
-        || (fx.comp_amount - d.comp_amount).abs() > 0.01
-        || (fx.drive - d.drive).abs() > 0.01
-        || (fx.guitar_mix - d.guitar_mix).abs() > 0.005
-        || (fx.chorus_mix - d.chorus_mix).abs() > 0.005
-        || (fx.filter_cutoff - d.filter_cutoff).abs() > 0.02
-        || (fx.delay_mix - d.delay_mix).abs() > 0.005
-        || (fx.reverb_mix - d.reverb_mix).abs() > 0.005
-}
-
 fn format_pan(pan: f32) -> String {
     if pan.abs() < 0.04 {
         "C".to_string()
@@ -1797,14 +2443,34 @@ fn format_pan(pan: f32) -> String {
     }
 }
 
-fn format_filter(cutoff: f32) -> String {
-    if cutoff < -0.02 {
-        format!("L{:.0}", -cutoff * 100.0)
-    } else if cutoff > 0.02 {
-        format!("H{:.0}", cutoff * 100.0)
-    } else {
-        "OFF".to_string()
-    }
+fn key_code(key: Key) -> String {
+    format!("{key:?}")
+}
+
+fn parse_key(s: &str) -> Option<Key> {
+    Key::from_name(s).or_else(|| match s {
+        "Num1" => Some(Key::Num1),
+        "Num2" => Some(Key::Num2),
+        "Num3" => Some(Key::Num3),
+        "Num4" => Some(Key::Num4),
+        "Num5" => Some(Key::Num5),
+        "Num6" => Some(Key::Num6),
+        "Num7" => Some(Key::Num7),
+        "Num8" => Some(Key::Num8),
+        "Num9" => Some(Key::Num9),
+        "Num0" => Some(Key::Num0),
+        "ArrowLeft" => Some(Key::ArrowLeft),
+        "ArrowRight" => Some(Key::ArrowRight),
+        "ArrowUp" => Some(Key::ArrowUp),
+        "ArrowDown" => Some(Key::ArrowDown),
+        "Backspace" => Some(Key::Backspace),
+        "Delete" => Some(Key::Delete),
+        "Enter" => Some(Key::Enter),
+        "Space" => Some(Key::Space),
+        "Tab" => Some(Key::Tab),
+        "Escape" => Some(Key::Escape),
+        _ => None,
+    })
 }
 
 fn format_key(key: Key) -> String {
@@ -1819,11 +2485,13 @@ fn format_key(key: Key) -> String {
         Key::Num8 => "8".into(),
         Key::Num9 => "9".into(),
         Key::Num0 => "0".into(),
-        Key::Space => "Space".into(),
-        Key::Enter => "Enter".into(),
+        Key::Space => "SPC".into(),
+        Key::Enter => "ENT".into(),
         Key::ArrowLeft => "←".into(),
         Key::ArrowRight => "→".into(),
-        Key::Backspace => "Bksp".into(),
+        Key::Backspace => "BS".into(),
+        Key::Delete => "DEL".into(),
+        Key::Tab => "TAB".into(),
         other => format!("{other:?}"),
     }
 }

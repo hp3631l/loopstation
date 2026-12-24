@@ -1,12 +1,12 @@
-# Loopstation User Manual
+# Loopstation Complete User Manual
 
-A Boss RC-505mkII-style live performance loopstation for Linux and Windows.
+A Boss RC-505mkII-style live performance loopstation for Linux and Windows with hands-free keyboard controls, **51 Input FX** (49 RC-505mkII + Gate & GTR Amp), and **55 Track FX** (53 RC-505mkII including Track-only effects + Gate & GTR Amp).
 
 ---
 
 ## 1. Getting Started
 
-### Option A: Download a Prebuilt Release (Recommended)
+### Option A: Download a Prebuilt Release
 Go to the [Releases page](https://github.com/hp3631l/loopstation/releases) and grab the file for your system:
 
 - **Linux:** Download `loopstation-x86_64.AppImage`, make it executable, and run it:
@@ -17,177 +17,233 @@ Go to the [Releases page](https://github.com/hp3631l/loopstation/releases) and g
 - **Windows:** Download `Loopstation.exe` (or extract `loopstation-windows.zip`) and double-click `Loopstation.exe`.
 
 ### Option B: Build from Source
-Requires Rust installed on your machine. On Linux you also need ALSA/windowing dev libraries (`libasound2-dev`, `pkg-config`, `libxkbcommon-dev`, `libwayland-dev`, `libx11-dev`, `libxcursor-dev`, `libxrandr-dev`, `libxi-dev`, `libgl1-mesa-dev`).
-
 ```bash
 cargo run --release
 ```
+On Linux, ALSA and windowing dev packages (`libasound2-dev`, `pkg-config`, `libxkbcommon-dev`, `libwayland-dev`, `libx11-dev`, `libxcursor-dev`, `libxrandr-dev`, `libxi-dev`, `libgl1-mesa-dev`) are required.
 
 ---
 
-## 2. Audio Setup (Top Bar)
+## 2. Audio Setup (`OUTPUT / I/O` — Top Right)
 
-Set up your mic and headphones before recording:
+- **`IN`:** Select your microphone or audio interface.
+- **`OUT`:** Select your headphones or speakers.
+- **Buffer (`256` / `512`):** Lower (`256`, default) = lower latency. Higher (`512`) = safer on slower hardware if you hear crackling.
+- **`GAIN`:** Adjusts microphone level before Input FX and loops.
+- **`MSTR`:** Master output volume (protected by a soft limiter against clipping).
+- **`MON` / `MON ON` (`G`):** Live microphone monitoring.
+  > **Warning:** Keep **`MON` OFF** when using laptop speakers — turning it on without headphones causes echo and feedback.
+- **`RFR`:** Refreshes audio devices if you plug in a mic/headset after launching.
+- **`KEYS`:** Opens the keyboard shortcut editor.
+- **`+ CH`:** Adds a new channel strip (unlimited channels).
+- **`SAVE`:** Exports all recorded loops as stereo WAV files.
 
-- **`IN` (Microphone / Input):** Pick your microphone or audio interface.
-- **`Gain`:** Adjusts incoming mic level before it enters Input FX and loops.
-- **`MON` / `MON ON` (Live Monitor):** Turns live microphone passthrough to your speakers/headphones on or off. Shortcut: **`I`**.
-  > **Tip:** Keep **`MON` OFF** when using laptop speakers — turning it on without headphones causes echo and loud feedback.
-- **`OUT` (Speakers / Headphones):** Pick your output device.
-- **Buffer Size (`64`, `128`, `256`, `512`):** Lower values give lower latency; higher values prevent crackling on slower hardware. Start with **`128`** (default).
-- **`Master`:** Overall output volume. A built-in master limiter protects against clipping.
-
-*Tip: Double-click any fader in the app to reset it to its default value.*
+*Tip: Double-click any slider in the app to reset it to its default value.*
 
 ---
 
-## 3. Recording Your First Loop
+## 3. Recording, Stopping, Clearing & One-Shot
 
-Loopstation starts with **5 channels** (`CH 1`–`CH 5`). Each channel holds up to **30 seconds** of stereo audio (at 48 kHz).
+Loopstation starts with **5 channels** (`TRACK 1`–`TRACK 5`). Each holds up to **30 seconds** of stereo audio at 48 kHz.
 
-Press a channel's main pad (or keys **`1`–`5`**) to cycle through its states:
-
-| LED Ring Color | State | What It Means |
+### Track States (Wheel Color)
+| Color | State | Meaning |
 | :--- | :--- | :--- |
-| **Gray** | Empty | Nothing recorded yet. Press to start recording. |
-| **Yellow** | Waiting | Armed to start recording on the next beat/loop boundary (when `Quantize` is on). |
-| **Boss Red** | Recording | Actively capturing your input. Press again to close the loop and play. |
-| **Green** | Playing | Loop is playing back. Press again to layer an overdub on top. |
-| **Amber / Orange** | Overdubbing | Adding a new layer over the playing loop. Press again to return to Playing. |
-| **White** | Waiting to Stop | Queued to stop at the next boundary. |
-| **Silver-Gray** | Stopped | Loop is saved in the channel but paused. Press to resume playback. |
+| **Gray** | `EMPTY` | Ready to record. Press to start. |
+| **Yellow** | `WAIT` | Armed to record on the next beat/loop boundary (`QNT` ON). |
+| **Red** | `REC` | Actively recording. Press again to close the loop and play. |
+| **Green** | `PLAY` | Playing. Press again to layer an overdub. |
+| **Amber** | `DUB` | Overdubbing on top of the loop. Press again to return to Play. |
+| **White** | `STOP..` | Queued to stop at the next boundary. |
+| **Silver** | `STOP` | Paused with loop saved. Press to resume. |
 
-To **stop** a channel, press its Stop pad (keys **`Q` `W` `E` `R` `T`**).
-
----
-
-## 4. Channel Card Controls
-
-Each channel card gives you:
-
-- **Loop Wheel & LCD:** Shows channel number, current state, playhead position, and loop length in seconds.
-- **Main Pad (`1`–`5`):** Records, plays, or overdubs. (If **`1-SHOT`** is enabled, restarts playback from the beginning on every press.)
-- **One-Shot Pad (`6`–`0`):** Instantly retriggers the recorded loop from the start like an MPC pad.
-- **Stop Pad (`Q`–`T`):** Stops the channel.
-- **`U#` (Undo):** Reverts the last overdub or recording (up to **4 undo levels**). Shortcuts: **`A` `S` `D` `F` `G`**.
-- **`R#` (Redo):** Re-applies an undone layer.
-- **`CLR` (Clear):** Erases the channel's audio. Shortcuts: **`Z` `X` `C` `V` `N`**.
-- **`REV` (Reverse):** Plays the loop backwards. Shortcut on focused track: **`P`**.
-- **`1-SHOT` (MPC Mode):** Makes the channel play once and stop, restarting immediately every time you hit it. Shortcut on focused track: **`O`**.
-- **`SYNC`:** Locks the channel to the master loop/tempo clock. Shortcut on focused track: **`L`**.
-- **`Vol` / `Pan`:** Per-channel volume and stereo left/right panning.
-- **`Track FX`:** Expands per-channel effects (**`Flt`**, **`Dly`**, **`Rev`**).
-
-### Adding & Removing Channels
-- Click **`+ Add Channel`** to add more channels (you can add as many as you want; rows wrap automatically into columns of 5).
-- Click the **`x`** in the top-right corner of a channel header to remove it (at least 1 channel must remain).
-- Newly added channels (`CH 6+`) start with **unbound** keyboard shortcuts — assign them in **`Keys`**.
+### Essential Track Controls
+- **Record / Play / Overdub:** **`1` `2` `3` `4` `5`** (or click the wheel / red `REC` pad).
+- **Stop:** **`Q` `W` `E` `R` `T`** (or click `STOP`).
+- **Move `FOCUS` (orange bar):** **`←` `→`**.
+- **Reset / Clear ONE channel:** Focus it and press **`Backspace`**, or click **`CLR`**.
+- **Reset / Clear ALL channels:** Press **`Delete`**, or click **`CLEAR`** under the LCD.
+- **Remove an extra channel strip:** Click the small **`x`** in its top-right corner.
+- **Undo / Redo:** Focus a channel and press **`U`** (Undo, up to 4 levels) or **`I`** (Redo).
+- **One-Shot (MPC Retrigger):**
+  - Focus a channel and press **`O`** (or click `1-SHOT`) to cut and restart playback from `0` immediately.
+  - Press **`K`** (or click `1-S`) to switch that channel's main pad (`1`–`5`) into permanent 1-Shot choke/retrigger mode.
+  - *Tip: Want direct **`6 7 8 9 0`** keys back for Tracks 1–5 One-Shot? Bind them in **`KEYS`** — it auto-saves!*
+- **Reverse (`REV`):** **`P`** on the focused channel.
+- **Sync (`SYNC`):** **`L`** on the focused channel (locks to the first loop or metronome).
+- **FX Send (`FX SEND ON`):** **`N`** on the focused channel (routes the track into the shared `TRACK FX` bus).
 
 ---
 
-## 5. MPC One-Shot Mode
+## 4. Tempo, Sync & Playback Modes (Center LCD)
 
-You can trigger recorded loops like an MPC drum machine in two ways:
-
-1. **Dedicated One-Shot Trigger (`6`–`0` or the pad button):** Works on any channel without changing its mode. Every press instantly cuts and restarts the loop from the beginning so you can fire multiple channels simultaneously.
-2. **`1-SHOT` Toggle (`O` on the focused channel):** Switches the channel's **main** pad (`1`–`5`) into one-shot choke/retrigger mode and stops playback after a single pass.
-
----
-
-## 6. Tempo, Sync & Playback Modes
-
-- **Master-Loop Sync:** When the metronome is **OFF** and you record your first loop, subsequent `SYNC`-enabled tracks automatically align to your first loop's boundary — not the idle metronome BPM.
-- **Metronome (`MET`):** Toggle on/off with **`M`** and adjust its volume fader.
-- **`BPM` & `TAP`:** Click **`TAP`** (or press **`B`**) repeatedly to tap a tempo.
-- **`Quantize`:** Snaps recording start/stop to the active beat/loop boundary.
-- **`MULTI` vs `SINGLE`:**
-  - **`MULTI` (default):** Multiple channels play together at the same time.
-  - **`SINGLE`:** Playing a channel stops the other channels (useful for switching song sections: verse / chorus / bridge).
-- **Global Transport:** **`Start All`** (`Enter`), **`Stop All`** (`Space`), **`Clear All`** (`Backspace`).
+- **BPM:** Drag the BPM number on the LCD, or tap **`B`** (`TAP`) repeatedly.
+- **`MET` (`M`):** Turns the metronome click on/off; adjust its volume with the `MET` slider underneath.
+- **`QNT` (Quantize):** Snaps recording start/stop to the active loop or metronome beat boundary.
+  - When **`MET` is OFF**, subsequent `SYNC`-enabled tracks automatically align to your **first recorded loop's length**, not the idle metronome.
+- **`MULTI` vs `SNGL`:**
+  - **`MULTI`:** Multiple loops play together.
+  - **`SNGL`:** Starting a track stops the other non-one-shot tracks (great for verse / chorus / bridge switching).
+- **Global Transport:** **`Space`** = Start/Stop All · **`Enter`** = Start All · **`Delete`** = Clear All.
 
 ---
 
-## 7. Effects (Input FX & Track FX)
+## 5. How the FX Racks Work (`INPUT FX` & `TRACK FX`)
 
-### Input FX Rack (Pre-Loop)
-Click **`Input FX`** in the top bar to open the 9-fader rack. Input FX are applied to your microphone **before** audio is recorded into a loop (and on live monitoring when `MON` is on).
+Both FX sections follow the Boss RC-505mkII layout: **4 banks (`B1`–`B4`) × 4 serial slots (`A → B → C → D`)**.
 
-| Control | Range | What It Does |
+- **`INPUT FX` (top-left, red):** Processes your **live mic/voice *before* it hits the loop**. Anything ON gets recorded into the loop permanently.
+  - Keys: **`A` `S` `D` `F`** for slots A–D · **`F1`–`F4`** (or **`Shift+A/S/D/F`** or **`Tab`**) to switch banks.
+- **`TRACK FX` (middle strip, amber):** Shared live effects bus for **loops already playing**. Does **not** overwrite the loop. Only tracks with **`FX SEND ON`** lit amber go through it.
+  - Keys: **`Z` `X` `C` `V`** for slots A–D · **`F5`–`F8`** (or **`Shift+Z/X/C/V`**) to switch banks.
+
+### Buttons on Every FX Card
+- **`A·A` / `A·Z`:** Turn the slot **ON / OFF** *(the letter after `·` is the keyboard shortcut)*.
+- **Dropdown:** Choose any effect type for that slot.
+- **`TGL` (Toggle):** Tap the key once to turn **ON**; tap again to turn **OFF**.
+- **`MOM` (Momentary):** **Hold** the key down to keep it **ON**; **let go** to turn it **OFF** instantly (ideal for `BRPT`, `VNYL`, `BSCT`, `WARP`, `TWST`).
+- **`ED` (Edit):** Opens a popup window with **all 4 sliders** for that effect, plus `TGL`/`MOM` and `Reset Effect Defaults`.
+- **Slider:** Main parameter (strength, cutoff, rate, mix, etc.). Double-click to reset.
+- **`ALL OFF`:** Quickly bypasses all 4 active slots in the current bank.
+
+*Effects always start safely **OFF** on launch, while your bank layouts, types, `TGL`/`MOM` modes, and parameter tweaks are auto-saved.*
+
+---
+
+## 6. Complete Effects Reference
+
+### Filter & Modulation
+| Code | Effect | What It Does |
 | :--- | :--- | :--- |
-| **Gate** | `0%` – `100%` | Noise gate that cuts background hiss/room noise when you're quiet. |
-| **Sub** | `0%` – `100%` | Pitch-synchronous **-1 octave** sub-bass shifter tuned for voice & beatboxing. |
-| **Comp** | `0%` – `100%` | Dynamic compressor to even out loud and quiet hits. |
-| **Drive** | `0%` – `100%` | Warm soft-clip saturation/distortion. |
-| **Chorus** | `0%` – `100%` | Stereo chorus width. |
-| **Filter** | `-LPF` / `OFF` / `+HPF` | Bipolar DJ filter (left = low-pass, center = off, right = high-pass). |
-| **Delay** | `0%` – `100%` | Stereo feedback delay mix. |
-| **Dly ms** | `50ms` – `900ms` | Delay time in milliseconds (default `375ms`). |
-| **Reverb** | `0%` – `100%` | Stereo Schroeder reverb mix. |
+| **`LPF`** | Low-Pass Filter | Cuts highs for a muffled / underwater sound. |
+| **`HPF`** | High-Pass Filter | Cuts bass for a thin / radio build-up. |
+| **`BPF`** | Band-Pass Filter | Keeps only mids for a megaphone / telephone tone. |
+| **`PHSR`** | Phaser | Sweeping liquid notch modulation. |
+| **`FLNG`** | Flanger | Jet-plane sweeping comb filter. |
+| **`CHR`** | Chorus | Thickens and widens with detuned stereo doubling. |
+| **`VIB`** | Vibrato | Smooth pitch wobble. |
+| **`SYNT`** | Synth | Wave-folded resonant synthesizer texture. |
+| **`LOFI`** | Lo-Fi | Bitcrusher + sample-rate reduction for crunchy retro grit. |
+| **`RING`** | Ring Modulator | Metallic sci-fi carrier modulation. |
+| **`ISOL`** | Isolator | 3-band DJ kill EQ (`LOW` / `MID` / `HIGH`). |
+| **`STEN`** | Stereo Enhance | Mid/Side stereo width expander. |
 
-Click **`Reset FX`** inside the rack to turn all Input FX back to their defaults, or **double-click** any single fader to reset it.
+### Pitch & Vocal
+| Code | Effect | What It Does |
+| :--- | :--- | :--- |
+| **`OCT`** | Octave (-1 Sub) | Clean pitch-synchronous `-1` octave sub bass for voice/beatbox. |
+| **`G>BS`** | Guitar To Bass | Deep smoothed `-1` octave bass tone. |
+| **`TRNP`** | Transpose | Stepped `-12` to `+12` semitone pitch shifter. |
+| **`PBPD`** | Pitch Bend | Smooth continuous `-12` to `+12` pitch bend. |
+| **`SLGR`** | Slow Gear | Fades in each note/hit slowly for ambient swells. |
+| **`RBT`** | Robot | Metallic robot voice locked to a chosen musical note. |
+| **`ELEC`** | Electric | Harder square-wave robot/electric vocal tone. |
+| **`HARM`** | Harmony Manual | Adds selectable harmony intervals to your voice. |
+| **`HAUT`** | Harmony Auto | Adds dual chord-style harmony voices (Major/Minor/Power/Wide). |
+| **`VOC`** | Vocoder | 4-band classic envelope-following robot vocoder. |
+| **`OVOC`** | Oscillator Vocoder | Vocoder with blendable saw/square carrier oscillator. |
+| **`OBOT`** | Oscillator Bot | Synth-bot vocal carrier tuned to pitch. |
+| **`ARIFF`** | Auto Riff | Tempo-synced pitch arpeggiator across chord steps. |
 
-### Per-Track FX
-Click **`Track FX`** on any channel card to adjust effects only on that loop's playback:
-- **`Flt`:** Bipolar DJ filter (`-LPF` / `0 OFF` / `+HPF`)
-- **`Dly`:** Stereo delay mix
-- **`Rev`:** Stereo reverb mix
+### Dynamics, Tone & Amp
+| Code | Effect | What It Does |
+| :--- | :--- | :--- |
+| **`GATE`** | Noise Gate *(Bonus)* | Cuts background hiss/room noise between hits. |
+| **`COMP`** | Dynamics / Comp | Evens out loud and quiet hits for punch. |
+| **`DRV`** | Distortion / Drive | Warm overdrive / crunch saturation. |
+| **`GTR`** | GTR Amp + Cab *(Bonus)* | Electric guitar amp sim with built-in noise gate, mid-bite, and cab tone. |
+| **`EQ`** | 3-Band EQ | Gentle low/mid/high tone shaping. |
+| **`PAMP`** | PreAmp | Warm console preamp boost and saturation. |
+| **`SUST`** | Sustainer | Heavy smooth sustain compressor for long notes. |
+| **`RDIO`** | Radio | Tight vintage radio bandpass with grit and subtle hiss. |
+
+### Spatial & Time-Based
+| Code | Effect | What It Does |
+| :--- | :--- | :--- |
+| **`DLY`** | Delay | Stereo feedback echo. |
+| **`PDLY`** | Panning Delay | Ping-pong echo bouncing left ↔ right. |
+| **`TAPE`** | Tape Echo | Warm analog-style echo with wow/flutter pitch drift. |
+| **`GDLY`** | Granular Delay | Randomized micro-grain shimmering echoes. |
+| **`RDLY`** | Reverse Delay | Plays echo chunks backwards for dreamy swells. |
+| **`MDLY`** | Modulating Delay | Chorus-modulated stereo echo. |
+| **`REV`** | Reverb | Lush stereo room/hall tail. |
+| **`GREV`** | Gate Reverb | 80s-style reverb that cuts off sharply on silence. |
+| **`RREV`** | Reverse Reverb | Swelling backwards reverb build-up. |
+
+### Rhythmic, Glitch & Track-Only
+| Code | Effect | What It Does |
+| :--- | :--- | :--- |
+| **`APAN`** | Auto Pan | Tempo-synced left/right panning motion. |
+| **`MPAN`** | Manual Pan | Fixed stereo position adjustment. |
+| **`TREM`** | Tremolo | Tempo-synced volume pulsing. |
+| **`SLCR`** | Slicer | Tempo-synced rhythmic on/off stutter gate. |
+| **`SSLC`** | Step Slicer | 8-step rhythmic chop patterns synced to BPM. |
+| **`ROLL`** | Roll | Rapid tempo-synced drum-roll repeater. |
+| **`BRPT`** | Beat Repeat | Stutters the most recent beat slice in tempo. |
+| **`BSHF`** | Beat Shift | Offsets beat phase for glitchy groove shifts. |
+| **`VNYL`** | Vinyl Flick | Turntable slowdown / brake pitch drop. |
+| **`BSCT`** | Beat Scatter **`[Track FX only]`** | Tempo-synced shuffled slice playback. |
+| **`WARP`** | Warp **`[Track FX only]`** | Sweeping pitch/time warp modulation. |
+| **`TWST`** | Twist **`[Track FX only]`** | Accelerating pitch-twist spiral effect. |
+| **`FRZ`** | Freeze **`[Track FX only]`** | Captures and sustains an infinite ambient frozen chord/texture. |
 
 ---
 
-## 8. Saving Your Loops
+## 7. Complete Default Keyboard Map
 
-Click **`Save`** in the top bar to export all non-empty channels as stereo **16-bit PCM WAV** files (`track_1.wav`, `track_2.wav`, etc.).
+### Direct Track Keys
+| Action | T1 | T2 | T3 | T4 | T5 |
+| :--- | :---: | :---: | :---: | :---: | :---: |
+| **Rec / Play / Dub** | `1` | `2` | `3` | `4` | `5` |
+| **Stop** | `Q` | `W` | `E` | `R` | `T` |
 
+### Focused Track Keys (Orange `FOCUS` Bar)
+| Key | Action |
+| :---: | :--- |
+| **`←` / `→`** | Move focus to previous / next track |
+| **`U`** | Undo |
+| **`I`** | Redo |
+| **`O`** | One-Shot trigger (MPC hit) |
+| **`Backspace`** | Clear / reset focused track |
+| **`P`** | Toggle Reverse (`REV`) |
+| **`K`** | Toggle 1-Shot mode (`1-S`) |
+| **`L`** | Toggle Loop Sync (`SYNC`) |
+| **`N`** | Toggle Track FX Send (`FX SEND`) |
+
+### FX Rack Keys
+| Key | Action |
+| :---: | :--- |
+| **`A` `S` `D` `F`** | Input FX Slots A–D (tap for `TGL`, hold for `MOM`) |
+| **`F1`–`F4`** or **`Shift+A/S/D/F`** | Switch Input FX Bank 1–4 |
+| **`Tab`** | Cycle to next Input FX bank |
+| **`Z` `X` `C` `V`** | Track FX Slots A–D (tap for `TGL`, hold for `MOM`) |
+| **`F5`–`F8`** or **`Shift+Z/X/C/V`** | Switch Track FX Bank 1–4 |
+
+### Global Keys
+| Key | Action |
+| :---: | :--- |
+| **`Space`** | Start / Stop All tracks |
+| **`Enter`** | Start All tracks |
+| **`Delete`** | Clear All tracks |
+| **`M`** | Toggle Metronome |
+| **`B`** | Tap Tempo |
+| **`G`** | Toggle Mic Monitor (`MON`) |
+
+All shortcuts can be customized in **`KEYS`** and are auto-saved to `~/.config/loopstation/config.cfg`.
+
+---
+
+## 8. Saving & Exporting Loops
+
+Click **`SAVE`** (top-right) to export every non-empty channel as a stereo **16-bit PCM WAV** (`track_1.wav`, `track_2.wav`, etc.):
 - **Linux:** `~/Music/loopstation_<timestamp>/`
 - **Windows:** `%USERPROFILE%\Music\loopstation_<timestamp>\`
 
-The status message in the top bar shows the exact folder path after saving.
-
 ---
 
-## 9. Default Keyboard Shortcuts
+## 9. Troubleshooting
 
-### Per-Channel Controls (CH 1 – CH 5)
-
-| Action | CH 1 | CH 2 | CH 3 | CH 4 | CH 5 |
-| :--- | :---: | :---: | :---: | :---: | :---: |
-| **Rec / Play / Dub (or MPC Hit)** | `1` | `2` | `3` | `4` | `5` |
-| **One-Shot Trigger** | `6` | `7` | `8` | `9` | `0` |
-| **Stop** | `Q` | `W` | `E` | `R` | `T` |
-| **Undo** | `A` | `S` | `D` | `F` | `G` |
-| **Clear** | `Z` | `X` | `C` | `V` | `N` |
-
-### Global & Focused-Track Controls
-
-| Key | Action |
-| :---: | :--- |
-| **`←` / `→`** | Focus previous / next channel |
-| **`O`** | Toggle `1-SHOT` (MPC mode) on focused channel |
-| **`P`** | Toggle `REV` (reverse) on focused channel |
-| **`L`** | Toggle `SYNC` on focused channel |
-| **`Enter`** | Start All tracks |
-| **`Space`** | Stop All tracks |
-| **`Backspace`** | Clear All tracks |
-| **`M`** | Toggle Metronome |
-| **`B`** | Tap Tempo |
-| **`I`** | Toggle Mic Monitor (`MON`) |
-
----
-
-## 10. Customizing Keybinds
-
-1. Click **`Keys`** in the top bar to open the keybind panel.
-2. Click the key button next to any action.
-3. Press the new key you want to assign (press **`Esc`** to cancel).
-
-*Note: Channels 6 and above are added without default keys — use **`Keys`** to bind them.*
-
----
-
-## 11. Troubleshooting
-
-- **Echo or loud squealing:** Turn **`MON` OFF** when using speakers, or plug in headphones.
-- **Crackling or audio glitches:** Increase the buffer size in the top bar from `128` to **`256`** or **`512`**.
-- **Harmless `ALSA lib pcm_dmix` warnings in terminal (Linux):** These come from audio device discovery on Linux and can be safely ignored if audio works normally.
-- **AppImage won't run on Linux:** Make sure you ran `chmod +x loopstation-x86_64.AppImage`. On some minimal distros without FUSE, run it with `./loopstation-x86_64.AppImage --appimage-extract-and-run`.
-- **Windows SmartScreen warning:** Because the release binary isn't code-signed, click **More info → Run anyway** on first launch.
+- **Echo or loud feedback:** Turn **`MON` OFF** (`G`) when not wearing headphones.
+- **Crackling audio:** Switch the buffer dropdown in `OUTPUT / I/O` from **`256`** to **`512`**.
+- **Harmless `ALSA lib pcm_dmix` warnings (Linux terminal):** Normal ALSA device discovery messages; safe to ignore if audio works.
+- **Reset all shortcuts:** Open **`KEYS`** and click **`Reset Defaults`**.

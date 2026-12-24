@@ -44,7 +44,7 @@ const SUB_MAX_CANDIDATES: usize = 512;
 /// Pitch-synchronous (SOLA) -1 octave sub shifter tuned for voice and beatboxing.
 /// Zero-allocation on the audio thread; tracks fundamental period via a band-limited
 /// guide signal so it stays locked even on laptop mics with a weak fundamental.
-struct SubOctaveShifter {
+pub(crate) struct SubOctaveShifter {
     sample_rate: f32,
     buf: Vec<f32>,
     guide_buf: Vec<f32>,
@@ -68,7 +68,7 @@ struct SubOctaveShifter {
 }
 
 impl SubOctaveShifter {
-    fn new(sample_rate: f32) -> Self {
+    pub(crate) fn new(sample_rate: f32) -> Self {
         Self {
             sample_rate: sample_rate.max(8000.0),
             buf: vec![0.0; SUB_BUF_LEN],
@@ -89,11 +89,11 @@ impl SubOctaveShifter {
         }
     }
 
-    fn set_sample_rate(&mut self, sample_rate: f32) {
+    pub(crate) fn set_sample_rate(&mut self, sample_rate: f32) {
         self.sample_rate = sample_rate.max(8000.0);
     }
 
-    fn clear(&mut self) {
+    pub(crate) fn clear(&mut self) {
         self.buf.fill(0.0);
         self.guide_buf.fill(0.0);
         self.write_idx = 0;
@@ -243,7 +243,7 @@ impl SubOctaveShifter {
     }
 
     #[inline]
-    fn process(&mut self, input: f32) -> f32 {
+    pub(crate) fn process(&mut self, input: f32) -> f32 {
         let sr = self.sample_rate;
         let min_lag = (sr / 700.0).round().max(12.0) as usize;
         let max_lag = (sr / 65.0).round().min((SUB_BUF_LEN / 4) as f32) as usize;

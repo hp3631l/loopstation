@@ -24,6 +24,7 @@ pub struct LoopTrack {
     pub one_shot: bool,
     pub oneshot_pass: bool,
     pub loop_sync: bool,
+    pub fx_send: bool,
     pub fx_settings: FxSettings,
     pub fx_chain: StereoFxChain,
 
@@ -53,6 +54,7 @@ impl LoopTrack {
             one_shot: false,
             oneshot_pass: false,
             loop_sync: true,
+            fx_send: true,
             fx_settings: FxSettings::default(),
             fx_chain: StereoFxChain::new(sample_rate),
             slots,

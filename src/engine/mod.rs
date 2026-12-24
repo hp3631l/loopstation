@@ -1,8 +1,10 @@
 pub mod audio;
 pub mod dsp;
+pub mod fx_rack;
 pub mod track;
 
 use dsp::{FxSettings, MasterLimiter, Metronome, StereoFxChain};
+use fx_rack::{FxRackConfig, FxRackDsp, FxTarget, FX_BANKS, FX_SLOTS_PER_BANK};
 use track::{LoopTrack, TrackState, MAX_LOOP_FRAMES};
 
 pub const INITIAL_TRACKS: usize = 5;
@@ -33,6 +35,8 @@ pub enum EngineCommand {
     SetTrackReverse(usize, bool),
     SetTrackOneShot(usize, bool),
     SetTrackLoopSync(usize, bool),
+    SetTrackFxSend(usize, bool),
+    #[allow(dead_code)]
     SetTrackFx(usize, FxSettings),
     SetPlayMode(PlayMode),
     SetMasterBpm(f32),
@@ -41,7 +45,20 @@ pub enum EngineCommand {
     SetMetronomeVolume(f32),
     SetInputGain(f32),
     SetMonitorEnabled(bool),
+    #[allow(dead_code)]
     SetInputFx(FxSettings),
+    SetInputFxRack(Box<FxRackConfig>),
+    SetTrackFxRack(Box<FxRackConfig>),
+    SetFxSlotEnabled {
+        target: FxTarget,
+        bank: usize,
+        slot: usize,
+        enabled: bool,
+    },
+    SetFxActiveBank {
+        target: FxTarget,
+        bank: usize,
+    },
     SetMasterVolume(f32),
     TapTempo(f64), // timestamp in seconds
     StopAll,
@@ -61,6 +78,8 @@ pub struct TrackTelemetry {
     pub reverse: bool,
     pub one_shot: bool,
     pub loop_sync: bool,
+    #[allow(dead_code)]
+    pub fx_send: bool,
 }
 
 impl Default for TrackTelemetry {
@@ -76,6 +95,7 @@ impl Default for TrackTelemetry {
             reverse: false,
             one_shot: false,
             loop_sync: true,
+            fx_send: true,
         }
     }
 }
@@ -123,8 +143,12 @@ pub struct LooperEngine {
     pub monitor_enabled: bool,
     pub master_volume: f32,
     pub input_fx_settings: FxSettings,
+    pub input_fx_rack: FxRackConfig,
+    pub track_fx_rack: FxRackConfig,
 
     input_fx_chain: StereoFxChain,
+    input_fx_dsp: FxRackDsp,
+    track_fx_dsp: FxRackDsp,
     metronome: Metronome,
     limiter: MasterLimiter,
 
@@ -156,7 +180,11 @@ impl LooperEngine {
             monitor_enabled: false,
             master_volume: 0.9,
             input_fx_settings: FxSettings::default(),
+            input_fx_rack: FxRackConfig::default_input(),
+            track_fx_rack: FxRackConfig::default_track(),
             input_fx_chain: StereoFxChain::new(sr),
+            input_fx_dsp: FxRackDsp::new(sr),
+            track_fx_dsp: FxRackDsp::new(sr),
             metronome: Metronome::new(sr),
             limiter: MasterLimiter::new(),
             master_loop_frames: None,
@@ -179,6 +207,8 @@ impl LooperEngine {
         let sr = sample_rate.max(8000.0);
         self.sample_rate = sr;
         self.input_fx_chain.set_sample_rate(sr);
+        self.input_fx_dsp.set_sample_rate(sr);
+        self.track_fx_dsp.set_sample_rate(sr);
         self.metronome.set_sample_rate(sr);
         for t in &mut self.tracks {
             t.set_sample_rate(sr);
@@ -245,6 +275,9 @@ impl LooperEngine {
             EngineCommand::SetTrackLoopSync(idx, sync) if idx < self.tracks.len() => {
                 self.tracks[idx].loop_sync = sync;
             }
+            EngineCommand::SetTrackFxSend(idx, send) if idx < self.tracks.len() => {
+                self.tracks[idx].fx_send = send;
+            }
             EngineCommand::SetTrackFx(idx, fx) if idx < self.tracks.len() => {
                 self.tracks[idx].fx_settings = fx;
             }
@@ -275,6 +308,37 @@ impl LooperEngine {
             }
             EngineCommand::SetInputFx(fx) => {
                 self.input_fx_settings = fx;
+            }
+            EngineCommand::SetInputFxRack(rack) => {
+                self.input_fx_rack = *rack;
+            }
+            EngineCommand::SetTrackFxRack(rack) => {
+                self.track_fx_rack = *rack;
+            }
+            EngineCommand::SetFxSlotEnabled {
+                target,
+                bank,
+                slot,
+                enabled,
+            } => {
+                if bank < FX_BANKS && slot < FX_SLOTS_PER_BANK {
+                    match target {
+                        FxTarget::Input => {
+                            self.input_fx_rack.banks[bank].slots[slot].enabled = enabled;
+                        }
+                        FxTarget::Track => {
+                            self.track_fx_rack.banks[bank].slots[slot].enabled = enabled;
+                        }
+                    }
+                }
+            }
+            EngineCommand::SetFxActiveBank { target, bank } => {
+                if bank < FX_BANKS {
+                    match target {
+                        FxTarget::Input => self.input_fx_rack.active_bank = bank,
+                        FxTarget::Track => self.track_fx_rack.active_bank = bank,
+                    }
+                }
             }
             EngineCommand::SetMasterVolume(v) => {
                 self.master_volume = v.clamp(0.0, 1.5);
@@ -527,8 +591,10 @@ impl LooperEngine {
             self.input_peak_l = (self.input_peak_l * 0.9992).max(raw_l.abs());
             self.input_peak_r = (self.input_peak_r * 0.9992).max(raw_r.abs());
 
-            // Apply Input FX
-            let (fx_l, fx_r) = self.input_fx_chain.process(raw_l, raw_r, &self.input_fx_settings);
+            // Apply Input FX (new RC-505mkII A-D x 4 rack)
+            let (fx_l, fx_r) =
+                self.input_fx_dsp
+                    .process(raw_l, raw_r, self.bpm, &self.input_fx_rack);
 
             // Determine sync boundary: follow the master track's loop start if playing;
             // otherwise fall back to the metronome downbeat when metronome is enabled.
@@ -575,14 +641,26 @@ impl LooperEngine {
                 self.current_beat = (self.current_beat + 1) % self.beats_per_bar;
             }
 
-            // Sum all 5 tracks
-            let mut sum_l = 0.0_f32;
-            let mut sum_r = 0.0_f32;
+            // Sum tracks into Track-FX bus vs dry bus (RC-505mkII shared Track FX routing)
+            let mut fx_sum_l = 0.0_f32;
+            let mut fx_sum_r = 0.0_f32;
+            let mut dry_sum_l = 0.0_f32;
+            let mut dry_sum_r = 0.0_f32;
             for t in &mut self.tracks {
                 let (tl, tr) = t.process_frame(fx_l, fx_r);
-                sum_l += tl;
-                sum_r += tr;
+                if t.fx_send {
+                    fx_sum_l += tl;
+                    fx_sum_r += tr;
+                } else {
+                    dry_sum_l += tl;
+                    dry_sum_r += tr;
+                }
             }
+            let (tfx_l, tfx_r) =
+                self.track_fx_dsp
+                    .process(fx_sum_l, fx_sum_r, self.bpm, &self.track_fx_rack);
+            let mut sum_l = dry_sum_l + tfx_l;
+            let mut sum_r = dry_sum_r + tfx_r;
 
             // Optional input monitoring
             if self.monitor_enabled {
@@ -625,6 +703,7 @@ impl LooperEngine {
                 reverse: t.reverse,
                 one_shot: t.one_shot,
                 loop_sync: t.loop_sync,
+                fx_send: t.fx_send,
             })
             .collect();
         let spb = self.samples_per_beat().max(1) as f32;
